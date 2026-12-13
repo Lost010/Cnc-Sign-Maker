@@ -1,0 +1,51 @@
+SIGN MAKER
+==========
+
+HOW TO BUILD THE PROGRAM
+  Double-click  Build EXE.bat
+  It finds Python (or installs it for you), builds everything into a private
+  folder, obfuscates the code, and packs it into one file:
+        Sign Maker\sign_maker.exe
+  Then it tests the exe and, when that passes, DELETES the source files here
+  (sign_maker.py, build_exe.ps1, Build EXE.bat, Run Sign Maker.bat) so only the
+  finished program is left.
+  --> Keep a copy of this original folder somewhere if you might want to
+      rebuild later. To build WITHOUT deleting the source, run in PowerShell:
+        .\build_exe.ps1 -KeepSource
+
+USING THE PROGRAM
+  Double-click sign_maker.exe. The designer opens in its own window with a live
+  preview. The program hosts the page on your own computer (127.0.0.1) on a free
+  port and serves it straight from memory: no page file is written to disk, and
+  nothing is loaded from the internet.
+
+  Finished files (DXF, SVG, PNG, settings) go into a 'signs' folder next to
+  sign_maker.exe.
+
+WHAT YOU CAN CHANGE
+  Big letter (any A-Z), name, and top-left / top-right text - each can be
+  switched off. All capitals. 8 script fonts, 10 name fonts. Size in inches or
+  mm. Circle / rounded square / octagon frame. Frame and band thickness.
+  Big-letter size, position and weight. Name width and spacing. Hanging tab.
+  Decorations: flowers, tulips, pine, oak, ferns, wheat, laurel wreath,
+  mountains, stars, hearts, birds, butterflies - each sized and placed to fill
+  the open space inside the frame. Smallest metal width, smallest hole.
+
+PLASMA / LASER READY
+  Every sign is one connected piece. Needle-thin tips are rounded off, holes too
+  small to cut are filled, inside cuts are listed before the outside cut, on
+  layers CUT_INSIDE and CUT_OUTSIDE. The file is in inches (or mm).
+
+COMMAND LINE (Command Prompt in this folder, or with sign_maker.exe)
+  sign_maker.exe --name SMITH --letter S --top-right 2024 --decor pine,bird
+  sign_maker.exe --no-letter --no-name --no-top-text --decor oak,flower
+  sign_maker.exe --batch "example names.csv"
+  sign_maker.exe --config "HAWLEY EST 1966 sign 24in settings.json"
+  sign_maker.exe --menu       (a simple text menu)
+  sign_maker.exe --help
+
+The exe holds Python, every library, DLL and font. Copy the 'Sign Maker' folder
+to any 64-bit Windows 10/11 PC and it runs; nothing to install. The designer
+window is Microsoft Edge (or Chrome) opened in app mode - both already on
+Windows - so there is no extra runtime to install. Saved files go to your
+browser's Downloads folder (or it asks where, depending on your settings).
