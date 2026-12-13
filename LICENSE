@@ -1,0 +1,106 @@
+SOURCE-AVAILABLE COMMERCIAL-USE LICENSE
+Version 1.0
+
+Copyright (c) 2026. All rights reserved by the applicable copyright holder.
+
+This license applies only to material owned or controlled by the copyright holder. Third-party components remain subject to their respective licenses.
+
+1. DEFINITIONS
+
+"Software" means the CNC Sign Maker project files and the original code, documentation, and materials distributed by the copyright holder, excluding third-party components.
+
+"Software Copy" means a copy of the Software, whether in source, modified source, compiled, packaged, or executable form.
+
+"Physical Output" means a physical sign or other tangible item independently designed or produced using the Software.
+
+2. LICENSE GRANT
+
+Subject to this license, the copyright holder grants each recipient a worldwide, non-exclusive, royalty-free, non-transferable permission to:
+
+(a) view and study the Software;
+(b) download the Software;
+(c) run the Software for personal or commercial purposes;
+(d) modify the Software for personal or internal business use; and
+(e) create and sell Physical Outputs made using the Software.
+
+This is a source-available license. It is not an OSI-approved open-source license.
+
+3. RESTRICTION ON SALE AND COMMERCIAL REDISTRIBUTION OF THE SOFTWARE
+
+Without prior written permission from the copyright holder, recipients may not:
+
+(a) sell or offer for sale any Software Copy;
+(b) charge a fee for providing, delivering, hosting, or granting access to the Software;
+(c) include the Software in a paid software bundle or paid product distribution;
+(d) sublicense the Software for a fee or sell rights to use it;
+(e) operate a paid download service or paid hosted offering whose product is access to the Software; or
+(f) commercially redistribute the Software, whether modified or unmodified.
+
+This section does not prohibit charging for CNC design services, manufacturing services, or Physical Outputs created using the Software, provided the Software itself is not sold, bundled, or supplied to the customer in violation of this license.
+
+4. SHARING AND MODIFIED VERSIONS
+
+Recipients may make and use modifications for permitted personal or internal business use.
+
+Recipients may share modifications and source copies only on a non-commercial basis, provided that:
+
+(a) this license accompanies the shared copy;
+(b) copyright and attribution notices are retained;
+(c) the recipient does not charge for the Software Copy or access to it; and
+(d) the recipient does not imply that the modified version is an official release.
+
+No recipient may sell a modified version or use modification as a way to evade Section 3.
+
+5. OWNERSHIP AND ATTRIBUTION
+
+The original Software remains protected by copyright. This license does not transfer ownership of the original Software.
+
+Recipients must not falsely claim authorship or ownership of the original project, remove required notices, or misrepresent an unofficial modification as an official release.
+
+Contributions do not automatically transfer ownership. Any contribution submitted to the project is subject to the terms clearly presented by the project maintainer when the contribution is accepted.
+
+6. THIRD-PARTY MATERIAL
+
+Third-party components are not relicensed by this document. Their respective license terms apply and may permit rights or impose obligations different from this license. Recipients are responsible for identifying and complying with those terms.
+
+7. ACCESS AND PROJECT SERVICES
+
+The copyright holder may maintain, update, suspend, or discontinue project-hosted services, official downloads, verification services, or update services, subject to applicable law and rights already granted under this license.
+
+This clause does not guarantee that an already downloaded offline copy can be remotely disabled. Any termination of a recipient's license is governed by Section 8 and applicable law.
+
+8. TERMINATION
+
+A recipient's permissions may terminate upon a material breach of this license, subject to applicable law and any required notice or opportunity to cure.
+
+Upon termination, the recipient must stop the activity that violates the license and comply with lawful requirements concerning continued use or copies.
+
+9. DISCLAIMER OF WARRANTY
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE SOFTWARE IS PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT.
+
+No guarantee is made that the Software will be uninterrupted, error-free, compatible with a particular CNC machine, or suitable for a particular production workflow.
+
+10. CNC PRODUCTION RESPONSIBILITY
+
+Recipients are responsible for checking designs, dimensions, toolpaths, machine settings, materials, and output files before production. Recipients must follow the CNC machine manufacturer's instructions and applicable safety requirements.
+
+11. LIMITATION OF LIABILITY
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE COPYRIGHT HOLDER WILL NOT BE LIABLE FOR INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, EXEMPLARY, OR PUNITIVE DAMAGES, OR FOR loss of profits, data, business, or goodwill arising from the Software or this license.
+
+Nothing in this license excludes or limits liability that cannot legally be excluded or limited.
+
+12. GENERAL TERMS
+
+If a provision is unenforceable, it will be limited to the minimum extent necessary and the remaining provisions will continue in effect.
+
+Failure to enforce a provision is not a waiver.
+
+This license is the complete agreement governing the permissions it grants, except for applicable third-party licenses and separately accepted service terms.
+
+13. LICENSE CLASSIFICATION
+
+This license permits source inspection and certain modifications but prohibits commercial redistribution and sale of the Software. It is therefore not an open-source license under the standard Open Source Definition and must not be represented as OSI-approved.
+
+END OF LICENSE
