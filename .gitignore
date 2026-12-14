@@ -1,0 +1,31 @@
+# Build output
+build/
+dist/
+*.spec
+__pycache__/
+*.py[cod]
+
+# Python environments
+.venv/
+venv/
+env/
+
+# Program output (generated signs)
+signs/
+**/signs/
+*.dxf
+*.svg
+# keep the two project PNGs/examples if any are tracked; generated previews are ignored:
+*preview.png
+* settings.json
+
+# Delivered / packaged
+*.zip
+Sign Maker/
+sign_maker.exe
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

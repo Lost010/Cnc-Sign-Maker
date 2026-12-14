@@ -1,55 +1,108 @@
 # CNC Sign Maker
 
-A CNC sign-making application for designing and preparing sign projects for CNC production.
+Design **split-monogram signs** and export cut-ready files for a **plasma table, laser or CNC router**. Type a big script letter, a family name and a date, switch on decorations like flowers, trees, ferns, wheat, a laurel wreath, stars or birds, and watch the cut part update live. Export **DXF, SVG and PNG** — every sign comes out as one connected, cut-ready piece.
 
-## Source availability
+![The designer](docs/designer.png)
 
-The source code is publicly viewable and may be modified for permitted use under the accompanying custom license.
+![Example signs](docs/examples.png)
 
-**This project is source-available, not OSI-approved open source.** The license allows inspection and modification but restricts selling or commercially redistributing the software itself. A restriction on selling software copies is incompatible with the standard Open Source Definition.
+---
 
-## What is permitted
+## Highlights
 
-Subject to the `LICENSE`, users may:
+- **Live designer** in your browser — change anything and the cut part redraws instantly.
+- **One connected piece, every time.** Loose bits are bridged, needle-thin tips are rounded off, and holes too small to cut are filled.
+- **Cut-ready DXF.** Inside cuts are listed before the outside cut, on layers `CUT_INSIDE` / `CUT_OUTSIDE`, in inches or millimetres.
+- **Every letter A–Z** is drawn as the big script monogram; decorations grow to fill the open space around it.
+- **Runs offline and self-contained.** The finished program holds Python, every library and all the fonts. Nothing is sent anywhere; the designer is served from memory on `127.0.0.1`.
+- **No install for end users.** Build a single executable once and copy it to any similar machine.
 
-- View and study the source code.
-- Download the source code.
-- Modify the source code for their own permitted use.
-- Run the software for personal or commercial purposes.
-- Use the software in a CNC sign-making business.
-- Create and sell physical CNC signs and other physical products made using the software.
-- Share patches or suggestions with the project maintainer.
+---
 
-## What is not permitted
+## Quick start
 
-Unless the copyright holder gives prior written permission, users may not:
+### Windows
 
-- Sell the software, source code, binaries, or copies of the project.
-- Charge others for access to or delivery of the software.
-- Offer the software as a paid download, paid hosted application, or paid software bundle.
-- Sublicense the software or sell a license to it.
-- Remove required copyright and license notices.
-- Misrepresent ownership or authorship.
-- Use the software or its components in violation of third-party rights.
+1. Download or clone this repo and open the **`windows x64`** folder.
+2. Double-click **`Build EXE.bat`**. It finds Python (or installs it for you, no admin needed), builds everything in a private folder, obfuscates the code, and packs **`Sign Maker\sign_maker.exe`**. It then tests the exe.
+3. Double-click **`sign_maker.exe`**. The designer opens in a clean app window (Microsoft Edge or Chrome in app mode — already on Windows).
 
-The license permits modification, but modified copies remain subject to the same restrictions.
+Don't want to build? Double-click **`Run Sign Maker.bat`** to run it straight from Python (libraries install themselves the first time).
 
-## Python and HTML components
+> After a successful build the script deletes the source files so only the finished program is left. Keep a copy of the folder if you may want to rebuild, or build with `.\build_exe.ps1 -KeepSource`.
 
-The project may contain a Python verification/build component and an HTML application served by the Python component. Keep compatible versions of these components together. Changes to one component may require corresponding changes to the other.
+### Linux
 
-The project maintainer may publish official updates and identify compatible releases. Community modifications are not official releases unless expressly adopted by the maintainer.
+```bash
+cd "linux x64"
+chmod +x build_linux.sh
+./build_linux.sh          # makes  Sign Maker/sign_maker
+./"Sign Maker"/sign_maker # opens the designer (needs Chrome, Chromium, Edge or Brave)
+```
 
-## Access, updates, and availability
+Run it straight from Python instead with `./run_without_building.sh`. On Debian/Ubuntu you may first need `sudo apt install python3 python3-venv python3-pip`.
 
-The maintainer may update, suspend, or discontinue project-hosted services, official downloads, verification services, or update services, subject to applicable law and any applicable license grants.
+The lettering fonts are already in `linux x64/fonts/`, so nothing is downloaded during a Linux build.
 
-The maintainer cannot necessarily remotely disable a copy that has already been downloaded and is running offline. License restrictions and technical access controls are separate.
+---
 
-## Third-party components
+## Using the designer
 
-Third-party libraries, assets, and dependencies remain subject to their own licenses. This project's license does not override those terms.
+- **Words** — big letter, name, and top-left / top-right text (e.g. `EST` / `1966`). Each part can be switched off, so a sign can be just the frame and decorations.
+- **Fonts** — 8 script fonts for the big letter, 10 fonts for the name.
+- **Size & frame** — inches or millimetres; circle, rounded square or octagon; frame and band thickness; an optional hanging tab.
+- **Decorations** — flowers, tulips, pine, oak, ferns, wheat, laurel wreath, mountains, stars, hearts, birds, butterflies. Each is sized and placed to fill the open space inside the frame.
+- **Cutting** — smallest metal width and smallest hole, so the result suits your machine and material.
+
+Live read-outs show overall size, cut length, number of pierces and plate weight for the steel gauge you pick. Buttons export **DXF**, **SVG**, **PNG** and a **settings** file.
+
+---
+
+## Command line
+
+The program is fully scriptable (use `sign_maker.exe` on Windows, `./sign_maker` on Linux, or `python sign_maker.py`):
+
+```bash
+sign_maker --name SMITH --letter S --top-right 2024 --decor pine,bird
+sign_maker --no-letter --no-name --no-top-text --decor oak,flower   # frame + decorations only
+sign_maker --shape octagon --units mm --size 600 --name MUELLER
+sign_maker --batch "example names.csv"                              # many signs at once
+sign_maker --config "HAWLEY EST 1966 sign 24in settings.json"       # reuse a saved design
+sign_maker --menu        # a simple text menu
+sign_maker --list        # all fonts, frames and decorations
+sign_maker --help
+```
+
+Batch CSV columns are `letter,name,top_left,top_right` (only `name` is required; a blank `letter` uses the name's first letter). Output files go into a `signs` folder next to the program.
+
+---
+
+## Output and machine notes
+
+- Files are **DXF** (the cut file), **SVG** and a **PNG** preview, plus a JSON settings file.
+- The DXF is in inches (or mm) and scales as one piece in your CAM software.
+- Suited to roughly **16-gauge (1/16") to 1/8" steel**; keep signs **18 inches or larger** so the thinnest strokes stay clean.
+- Let your CAM software cut the inside openings before the outer edge and add lead-ins (most do both automatically).
+
+---
+
+## Project layout
+
+```
+windows x64/   Build EXE.bat, build_exe.ps1, Run Sign Maker.bat, sign_maker.py, READ ME.txt, example names.csv
+linux x64/     build_linux.sh, run_without_building.sh, sign_maker.py, fonts/, READ ME.txt, example names.csv
+```
+
+`sign_maker.py` contains the whole program, with the designer web page (engine, decorations, fonts and helper libraries) embedded so it runs offline. The Windows and Linux copies are identical.
+
+---
+
+## Fonts and third-party components
+
+The bundled fonts are Google Fonts under the **SIL Open Font License 1.1** (Roboto Slab under **Apache-2.0**). The browser preview uses opentype.js (MIT) and Clipper (Boost Software License). Geometry and packaging use Shapely, ezdxf, fontTools, Pillow and PyInstaller. Full attributions and licenses are in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md). Each component keeps its own license.
+
+---
 
 ## License
 
-See [`LICENSE`](LICENSE) for the full terms.
+**Source-available, not OSI open source.** You may view, modify and run the software, and **sell physical signs you make with it**, but you may **not sell or commercially redistribute the software itself**. See [`LICENSE`](LICENSE) for the full terms and [`SECURITY.md`](SECURITY.md) for reporting security issues.
