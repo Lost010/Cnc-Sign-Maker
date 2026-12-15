@@ -31,7 +31,7 @@ Thumbs.db
 .vscode/
 
 # Plasma Sheet Finder build output
-plasma finder windows/build/
-plasma finder windows/Plasma Sheet Finder/
+Plasma Sheet Finder/windows/build/
+Plasma Sheet Finder/windows/exe/
 *.bak
 *.new

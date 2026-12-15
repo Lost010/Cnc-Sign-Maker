@@ -5,7 +5,7 @@
     2. Makes a private build environment in .\build\venv.
     3. Installs pyserial + pyinstaller there.
     4. Packs ..\plasma_sheet_finder.py into ONE windowed file:
-         .\Plasma Sheet Finder\plasma_sheet_finder.exe
+         .\exe\plasma_sheet_finder.exe
   The source files are kept. Double-click "Build Plasma Finder EXE.bat".
   The exe updates itself from GitHub releases (tags plasma-vX.Y.Z).
 #>
@@ -15,7 +15,7 @@ $ProgressPreference = "SilentlyContinue"
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Here
 $Build = Join-Path $Here "build"
-$OutDir = Join-Path $Here "Plasma Sheet Finder"
+$OutDir = Join-Path $Here "exe"
 $Script = Join-Path (Split-Path -Parent $Here) "plasma_sheet_finder.py"
 
 function Say($t, $c = "Cyan") { Write-Host ""; Write-Host "==> $t" -ForegroundColor $c }

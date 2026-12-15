@@ -109,43 +109,6 @@ The bundled fonts are Google Fonts under the **SIL Open Font License 1.1** (Robo
 
 ---
 
-## Plasma Sheet Finder (plasma table control)
+## Plasma Sheet Finder
 
-`plasma_sheet_finder.py` is a separate tool for **GRBL-type plasma tables** (GRBL, grblHAL, FluidNC). It touch-probes the sheet with the torch's ohmic / floating-head sensor and runs your cuts.
-
-| Tab | What it does |
-|---|---|
-| **Sheet** | Finds the sheet's edges: width, length, true lower-left corner and skew. Sets X0 Y0 there, traces the outline. |
-| **Torch height** | Pierce height, cut height, pierce delay, switch offset, safe Z. Editable cut chart (CSV import/export). Touch off Z0, measure sheet thickness. |
-| **Height map** | Probes a grid to measure warp; colour map and flatness. |
-| **G-code** | Adds IHS before every pierce, pierce → cut height, warp compensation and skew rotation to a cut file. |
-| **▶ Run** | Built-in G-code sender: start, pause, stop, feed override, dry run (torch off), live tool-path view. |
-| **Connection & updates** | COM port / network / simulator, sharing, take turns, auto-update. |
-
-### Start it (no black console window)
-
-- Double-click **`Start Plasma Sheet Finder.vbs`** or **`Plasma Sheet Finder.pyw`**. pyserial installs itself the first time.
-- Or build a single exe: **`plasma finder windows\Build Plasma Finder EXE.bat`** → `plasma_sheet_finder.exe` (windowed, nothing to install).
-- Add `--console` to see a console for debugging. Logs and settings live in `%LOCALAPPDATA%\PlasmaSheetFinder`.
-
-### Using it with your other plasma software
-
-Windows lets only **one** program open a COM port at a time. No extra drivers are needed, pick one:
-
-1. **Run the cut from the ▶ Run tab** — this program does everything, the other one doesn't need the port.
-2. **Share** — tick *Share on TCP port* (2323). This program holds the COM port; a program that can talk to GRBL over TCP/telnet connects to `127.0.0.1:2323`. While this program probes, the other program's commands wait.
-3. **Take turns** — *Release port*, use the other program, disconnect it there; with *Keep trying* this program reconnects by itself.
-4. **Network** — FluidNC / grblHAL boards with WiFi/Ethernet accept a network connection while USB is in use.
-
-If the COM port doesn't show: plug in the USB cable, press **Refresh** or **Find GRBL**, or type it (e.g. `COM7`). Device Manager → *Ports (COM & LPT)* shows the number.
-
-### Auto-update
-
-On start (and with **Check for updates**) it compares its version with GitHub:
-
-- the `.py` / `.pyw` version updates from `plasma_sheet_finder.py` on the `main` branch (a backup is kept as `.bak`);
-- the exe updates from the newest release tagged `plasma-vX.Y.Z`, which the **Plasma Sheet Finder release** GitHub Action builds when such a tag is pushed.
-
-To publish an update: raise `__version__` in `plasma_sheet_finder.py`, push to `main`, then push the tag `plasma-v<version>`.
-
-> The plasma only fires from G-code you run on the ▶ Run tab (M3). Probing, framing, homing and height mapping never fire it. Always dry-run a new file first.
+A separate tool for **GRBL-type plasma tables** lives in the [`Plasma Sheet Finder`](Plasma%20Sheet%20Finder/) folder. It finds the sheet by touch-probing, handles torch height (IHS, pierce/cut height, warp map) and runs your cuts with a built-in sender. See its [README](Plasma%20Sheet%20Finder/README.md).

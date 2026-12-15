@@ -35,11 +35,12 @@ The plasma is only fired by G-code you run from the Run tab (M3).
 Probing, framing, homing and height mapping never fire it.
 
 Requirements: Python 3.8+ with tkinter. pyserial installs itself the first
-time if missing. Start it with "Plasma Sheet Finder.pyw" (no console window).
+time if missing. Start it with "Plasma Sheet Finder.pyw" or
+"Start Plasma Sheet Finder.vbs" (no console window).
 Add --console to see the console for debugging.
 """
 
-__version__ = "3.0.0"
+__version__ = "3.0.1"
 
 import json
 import math
@@ -65,7 +66,7 @@ from tkinter import ttk, messagebox, filedialog
 APP_NAME = "Plasma Sheet Finder"
 GITHUB_REPO = "Lost010/Cnc-Sign-Maker"
 GITHUB_BRANCH = "main"
-GITHUB_FILE = "plasma_sheet_finder.py"
+GITHUB_FILE = "Plasma%20Sheet%20Finder/plasma_sheet_finder.py"
 RELEASE_TAG_PREFIX = "plasma-v"
 FROZEN = getattr(sys, "frozen", False)
 IS_WIN = os.name == "nt"
@@ -1509,7 +1510,7 @@ class Updater:
         """Install the update and start the new version. Caller then exits."""
         if info["kind"] == "py":
             txt = info["text"]
-            compile(txt, GITHUB_FILE, "exec")                  # refuse a broken download
+            compile(txt, "plasma_sheet_finder.py", "exec")                  # refuse a broken download
             target = os.path.abspath(__file__)
             with open(target, encoding="utf-8", errors="ignore") as f:
                 old = f.read()
