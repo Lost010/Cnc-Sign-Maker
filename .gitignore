@@ -29,3 +29,9 @@ sign_maker.exe
 Thumbs.db
 .idea/
 .vscode/
+
+# Plasma Sheet Finder build output
+plasma finder windows/build/
+plasma finder windows/Plasma Sheet Finder/
+*.bak
+*.new

@@ -1,32 +1,45 @@
 #!/usr/bin/env python3
 """
-Plasma Sheet Finder  v2
+Plasma Sheet Finder  v3
 =======================
 A GUI tool for GRBL-style CNC plasma tables (GRBL, grblHAL, FluidNC).
-The plasma arc is NEVER fired by this program; it only probes with the
-torch's ohmic / floating-head sensor. Fired cutting happens when you run
-the G-code it writes, on your normal sender.
 
 Tabs
 ----
-1. Sheet       Finds the sheet's edges by touch-probing: width, length,
-               true lower-left corner, skew angle. Set work zero there,
-               or trace the outline ("Frame") to check it.
+1. Sheet         Finds the sheet's edges by touch-probing: width, length,
+                 true lower-left corner, skew angle. Set work zero there,
+                 or trace the outline ("Frame") to check it.
 2. Torch height  Pierce height, cut height, pierce delay, switch offset,
-               safe Z. Cut-chart presets per material/thickness.
-               Touch off Z0, measure sheet top / slat -> sheet thickness.
-3. Height map  Probes a grid over the sheet to measure warp. Heat map,
-               flatness, saves/loads the map.
-4. G-code      Loads a cut file and writes a new one with:
-               - Initial Height Sensing (IHS) before every pierce
-               - pierce height -> pierce delay -> drop to cut height
-               - height-map Z compensation along every cut
-               - rotation to match the sheet's skew
-               - optional cut-chart feed rate
+                 safe Z. Cut-chart presets. Touch off Z0, measure thickness.
+3. Height map    Probes a grid over the sheet to measure warp.
+4. G-code        Adds IHS, pierce/cut heights, warp compensation and skew
+                 rotation to a cut file.
+5. Run           Built-in G-code sender: run the cut file from this program
+                 (no other program needed). Pause, resume, stop, feed
+                 override, dry run, live tool-path preview.
+6. Connection    COM port / network / simulator, port sharing, take turns,
+                 updates.
 
-Requirements:  Python 3.8+, tkinter, pyserial (pip install pyserial)
-Tick "Simulator" to try everything without a machine.
+Sharing the table with another program (no extra drivers)
+---------------------------------------------------------
+Windows lets only one program open a COM port. This program can:
+  * Run the job itself (Run tab) - nothing else needs the port.
+  * Share its connection on a TCP port so a second program that can talk
+    to GRBL over the network (telnet / TCP) connects through it.
+  * Take turns: "Release port" frees the COM port for your other program,
+    and "keep trying" grabs it again as soon as it is free.
+  * Network mode: FluidNC / grblHAL boards with WiFi or Ethernet accept a
+    network connection while USB is used by something else.
+
+The plasma is only fired by G-code you run from the Run tab (M3).
+Probing, framing, homing and height mapping never fire it.
+
+Requirements: Python 3.8+ with tkinter. pyserial installs itself the first
+time if missing. Start it with "Plasma Sheet Finder.pyw" (no console window).
+Add --console to see the console for debugging.
 """
+
+__version__ = "3.0.0"
 
 import json
 import math
@@ -34,20 +47,166 @@ import os
 import queue
 import random
 import re
+import socket
+import subprocess
+import sys
+import tempfile
 import threading
 import time
-from dataclasses import dataclass, asdict, fields
+import traceback
+import urllib.request
+import webbrowser
+from collections import deque
+from dataclasses import dataclass, asdict
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
+APP_NAME = "Plasma Sheet Finder"
+GITHUB_REPO = "Lost010/Cnc-Sign-Maker"
+GITHUB_BRANCH = "main"
+GITHUB_FILE = "plasma_sheet_finder.py"
+RELEASE_TAG_PREFIX = "plasma-v"
+FROZEN = getattr(sys, "frozen", False)
+IS_WIN = os.name == "nt"
+NO_WINDOW = 0x08000000 if IS_WIN else 0          # CREATE_NO_WINDOW
+
+APP_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                       "PlasmaSheetFinder")
+os.makedirs(APP_DIR, exist_ok=True)
+CONFIG_PATH = os.path.join(APP_DIR, "settings.json")
+OLD_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".plasma_sheet_finder.json")
+LOG_PATH = os.path.join(APP_DIR, "log.txt")
+
+
+def file_log(msg):
+    try:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 2_000_000:
+            os.replace(LOG_PATH, LOG_PATH + ".old")
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------
+# Hide the console window (Windows)
+# --------------------------------------------------------------------------
+def hide_console():
+    """Hide the black cmd window when it belongs to this program only
+    (double-click / py launcher). A window you opened yourself stays."""
+    if not IS_WIN or "--console" in sys.argv:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        hwnd = k32.GetConsoleWindow()
+        if not hwnd:
+            return
+        pids = (wintypes.DWORD * 16)()
+        n = k32.GetConsoleProcessList(pids, 16)
+        shells = ("cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "wt.exe")
+        for i in range(min(n, 16)):
+            h = k32.OpenProcess(0x1000, False, pids[i])   # QUERY_LIMITED_INFORMATION
+            if not h:
+                continue
+            buf = ctypes.create_unicode_buffer(520)
+            size = wintypes.DWORD(520)
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                if os.path.basename(buf.value).lower() in shells:
+                    k32.CloseHandle(h)
+                    return                                  # user's own shell: keep it
+            k32.CloseHandle(h)
+        ctypes.windll.user32.ShowWindow(hwnd, 0)
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------
+# pyserial (installs itself if missing)
+# --------------------------------------------------------------------------
 try:
     import serial
     import serial.tools.list_ports
-except ImportError:  # simulator still works without pyserial
+except ImportError:
     serial = None
 
-CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".plasma_sheet_finder.json")
+
+def ensure_pyserial(log=print):
+    """Import pyserial, installing it for this user if needed."""
+    global serial
+    if serial is not None:
+        return True
+    if FROZEN:
+        return False
+    log("pyserial is missing – installing it (one time)…")
+    py = sys.executable
+    if py.lower().endswith("pythonw.exe"):
+        py = py[:-len("pythonw.exe")] + "python.exe"
+    try:
+        r = subprocess.run([py, "-m", "pip", "install", "--user", "--quiet",
+                            "--disable-pip-version-check", "pyserial"],
+                           creationflags=NO_WINDOW, capture_output=True, timeout=300)
+        if r.returncode != 0:
+            r = subprocess.run([py, "-m", "pip", "install", "--quiet", "pyserial"],
+                               creationflags=NO_WINDOW, capture_output=True, timeout=300)
+        import site
+        import importlib
+        try:
+            up = site.getusersitepackages()
+            if up not in sys.path:
+                sys.path.append(up)
+        except Exception:
+            pass
+        importlib.invalidate_caches()
+        import serial as _s
+        import serial.tools.list_ports  # noqa: F401
+        serial = _s
+        log("pyserial installed.")
+        return True
+    except Exception as e:
+        log(f"Could not install pyserial: {e}. Run:  py -m pip install pyserial")
+        return False
+
+
+LIKELY_CNC = ("ch340", "ch341", "arduino", "ftdi", "cp210", "usb serial", "usb-serial",
+              "silicon labs", "esp32", "stm", "cncplasma", "plasma", "grbl", "fluidnc", "usb")
+
+
+def list_serial_ports():
+    """[(device, description)] sorted, likely CNC controllers first."""
+    if serial is None:
+        return []
+    out = []
+    for p in serial.tools.list_ports.comports():
+        desc = (p.description or "").strip()
+        if desc.endswith(f"({p.device})"):
+            desc = desc[: -len(p.device) - 2].strip()
+        if desc in ("n/a", p.device):
+            desc = ""
+        out.append((p.device, desc))
+
+    def key(item):
+        dev, desc = item
+        likely = any(w in desc.lower() for w in LIKELY_CNC)
+        num = int(re.sub(r"\D", "", dev) or 0)
+        return (0 if likely else 1, num, dev)
+    return sorted(out, key=key)
+
+
+def port_label(dev, desc):
+    return f"{dev} — {desc}" if desc else dev
+
+
+def port_from_label(label):
+    return label.split("—")[0].strip()
+
+
+def parse_ver(s):
+    nums = [int(n) for n in re.findall(r"\d+", s or "")[:3]]
+    return tuple(nums + [0] * (3 - len(nums)))
+
 
 
 # ==========================================================================
@@ -112,102 +271,452 @@ class StopRequested(Exception):
 # ==========================================================================
 # Controllers
 # ==========================================================================
-class GrblController:
-    """Talks to a GRBL-compatible controller over serial."""
 
-    PRB_RE = re.compile(r"\[PRB:([-\d.]+),([-\d.]+),([-\d.]+)(?:,[-\d.]+)*:(\d)\]")
-    POS_RE = re.compile(r"(MPos|WPos):([-\d.]+),([-\d.]+),([-\d.]+)")
-    WCO_RE = re.compile(r"WCO:([-\d.]+),([-\d.]+),([-\d.]+)")
+# ==========================================================================
+# Connection layer: transports -> Hub -> (this program, sender, TCP clients)
+# ==========================================================================
+class PortBusyError(Exception):
+    def __init__(self, port):
+        super().__init__(
+            f"{port} is in use by another program (probably your plasma software). "
+            "Close/disconnect it there, or use 'Keep trying' to take turns, "
+            "or run the job from the Run tab here.")
+        self.port = port
 
-    def __init__(self, port, baud=115200, log=print):
-        if serial is None:
-            raise RuntimeError("pyserial is not installed: pip install pyserial")
-        self.log = log
-        self.ser = serial.Serial(port, baud, timeout=0.1)
-        self.lock = threading.Lock()
-        self.wco = (0.0, 0.0, 0.0)
-        time.sleep(2.0)                 # GRBL resets on connect
-        self.ser.write(b"\r\n\r\n")
-        time.sleep(0.5)
-        self.ser.reset_input_buffer()
-        self.send("$X")                 # clear alarm lock
-        self.send("G21 G90")            # mm, absolute
-        self.position()                 # fetch WCO
+
+class SerialTransport:
+    def __init__(self, port, baud, reset=False):
+        if not ensure_pyserial():
+            raise RuntimeError("pyserial is not available. Run:  py -m pip install pyserial")
+        s = serial.Serial()
+        s.port, s.baudrate = port, int(baud)
+        s.timeout, s.write_timeout = 0.05, 3
+        if not reset:          # don't reset the Arduino/controller on open
+            s.dtr = False
+            s.rts = False
+        try:
+            s.open()
+        except Exception as e:
+            msg = str(e)
+            low = msg.lower()
+            if ("permissionerror" in low or "access is denied" in low or "busy" in low
+                    or "errno 16" in low or "in use" in low):
+                raise PortBusyError(port) from e
+            if "filenotfound" in low or "cannot find" in low or "no such file" in low:
+                raise RuntimeError(f"{port} was not found. Check the USB cable, then press "
+                                   "Refresh. (Device Manager > Ports shows the COM number.)") from e
+            raise RuntimeError(f"Could not open {port}: {msg}") from e
+        self.s = s
+        self.name = port
+        if reset:
+            time.sleep(2.0)
+
+    def read(self):
+        return self.s.read(self.s.in_waiting or 1)
+
+    def write(self, b):
+        self.s.write(b)
 
     def close(self):
         try:
-            self.ser.close()
+            self.s.close()
         except Exception:
             pass
 
-    def _readline(self, timeout):
-        end = time.time() + timeout
-        buf = b""
-        while time.time() < end:
-            c = self.ser.read(1)
-            if not c:
-                continue
-            if c == b"\n":
-                return buf.decode(errors="ignore").strip()
-            buf += c
-        return None
 
-    def send(self, line, timeout=120.0):
-        """Send one line, wait for ok/error. Returns all other lines received."""
-        with self.lock:
-            self.ser.write((line + "\n").encode())
+_TELNET_RE = re.compile(rb"\xff[\xfb-\xfe].|\xff[\xf0-\xfa]", re.S)
+
+
+class TcpTransport:
+    """FluidNC / grblHAL over WiFi or Ethernet (telnet, usually port 23)."""
+
+    def __init__(self, host, port):
+        try:
+            self.sock = socket.create_connection((host, int(port)), timeout=5)
+        except OSError as e:
+            raise RuntimeError(f"Could not reach {host}:{port} ({e}). Check the IP address "
+                               "and that the controller is on the same network.") from e
+        self.sock.settimeout(0.05)
+        self.name = f"{host}:{port}"
+
+    def read(self):
+        try:
+            d = self.sock.recv(4096)
+        except socket.timeout:
+            return b""
+        if not d:
+            raise ConnectionError("Controller closed the connection")
+        return _TELNET_RE.sub(b"", d)
+
+    def write(self, b):
+        self.sock.sendall(b)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+REALTIME_BYTES = set(b"?!~\x18")
+
+
+class Hub:
+    """Owns the controller link. Several 'owners' (this program, the built-in
+    sender, TCP clients) can send lines; every ok/error is routed back to the
+    owner of the line it answers (GRBL answers in order)."""
+
+    def __init__(self, transport, log=print):
+        self.t = transport
+        self.log = log
+        self.pending = deque()
+        self.plock = threading.Lock()
+        self.wlock = threading.Lock()
+        self.cmd_lock = threading.Lock()
+        self.owners = {}                 # owner id -> callback(line)
+        self.events = []                 # callbacks for ALARM / RESET / LOST
+        self.internal_q = queue.Queue()
+        self.status = ""
+        self.state = "Unknown"
+        self.status_n = 0
+        self.status_cv = threading.Condition()
+        self.hold = 0
+        self.held = []
+        self.last_client_line = 0.0
+        self.alive = True
+        self.client_bufs = {}
+        self.owners["internal"] = self.internal_q.put
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    # ---- low level
+    def _write(self, b):
+        with self.wlock:
+            self.t.write(b)
+
+    def realtime(self, b):
+        self._write(b)
+
+    def send_line(self, owner, line):
+        if isinstance(line, str):
+            line = line.encode(errors="ignore")
+        with self.plock:
+            self.pending.append(owner)
+            self._write(line.rstrip(b"\r\n") + b"\n")
+
+    def close(self):
+        self.alive = False
+        self.t.close()
+
+    # ---- reading + routing
+    def _reader(self):
+        buf = b""
+        while self.alive:
+            try:
+                d = self.t.read()
+            except Exception as e:
+                if self.alive:
+                    self.log(f"Connection lost: {e}")
+                    self.alive = False
+                    self._event("LOST")
+                break
+            if not d:
+                continue
+            buf += d
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                line = raw.strip().decode(errors="ignore")
+                if line:
+                    try:
+                        self._route(line)
+                    except Exception as e:
+                        file_log(f"route error {e}")
+
+    def _event(self, what):
+        self.internal_q.put(what)
+        for cb in list(self.events):
+            try:
+                cb(what)
+            except Exception:
+                pass
+
+    def _route(self, line):
+        if line == "ok" or line.startswith("error"):
+            with self.plock:
+                owner = self.pending.popleft() if self.pending else None
+            self._deliver(owner, line)
+        elif line.startswith("<"):
+            st = line[1:].split("|")[0].split(":")[0]
+            with self.status_cv:
+                self.status, self.state = line, st
+                self.status_n += 1
+                self.status_cv.notify_all()
+            self._broadcast_clients(line)
+        elif line.startswith("Grbl ") or line.startswith("GrblHAL"):
+            with self.plock:
+                self.pending.clear()
+            self.log(f"Controller: {line}")
+            self._broadcast_clients(line)
+            self._event("RESET")
+        elif line.startswith("ALARM"):
+            self.log(f"Controller {line}  (unlock with $X or home)")
+            self._broadcast_clients(line)
+            self._event(line)
+        elif line.startswith("[MSG") or line.startswith("[echo"):
+            self._broadcast_clients(line)
+            if "[MSG" in line:
+                self.log(f"Controller {line}")
+        else:
+            with self.plock:
+                owner = self.pending[0] if self.pending else None
+            self._deliver(owner, line)
+
+    def _deliver(self, owner, line):
+        cb = self.owners.get(owner)
+        if cb:
+            cb(line)
+        else:
+            self._broadcast_clients(line)
+
+    def _broadcast_clients(self, line):
+        for oid, cb in list(self.owners.items()):
+            if oid.startswith("tcp:"):
+                cb(line)
+
+    # ---- this program's own commands
+    def command(self, line, timeout=120.0):
+        """Send one line, wait for ok. Returns the other reply lines."""
+        if not self.alive:
+            raise RuntimeError("Not connected")
+        with self.cmd_lock:
+            while not self.internal_q.empty():
+                self.internal_q.get_nowait()
+            self.send_line("internal", line)
             lines = []
             end = time.time() + timeout
             while time.time() < end:
-                r = self._readline(1.0)
-                if r is None:
+                try:
+                    r = self.internal_q.get(timeout=0.5)
+                except queue.Empty:
+                    if not self.alive:
+                        raise RuntimeError("Connection lost")
                     continue
                 if r == "ok":
                     return lines
-                if r.startswith("error") or r.startswith("ALARM"):
-                    raise RuntimeError(f"Controller: '{line}' -> {r}")
+                if r.startswith("error"):
+                    raise RuntimeError(f"Controller: '{line}' -> {r}{grbl_error_text(r)}")
+                if r.startswith("ALARM"):
+                    raise RuntimeError(f"Controller alarm during '{line}': {r}")
+                if r in ("RESET", "LOST"):
+                    raise RuntimeError(f"Controller {r.lower()} during '{line}'")
                 lines.append(r)
             raise TimeoutError(f"No reply to '{line}'")
 
+    def request_status(self, timeout=1.0):
+        with self.status_cv:
+            n = self.status_n
+        self.realtime(b"?")
+        with self.status_cv:
+            self.status_cv.wait_for(lambda: self.status_n > n, timeout)
+            return self.status
+
+    # ---- other programs (TCP clients)
+    def from_client(self, cid, data):
+        buf = self.client_bufs.get(cid, b"")
+        for byte in data:
+            if byte in REALTIME_BYTES or byte >= 0x80:
+                self.realtime(bytes([byte]))
+                continue
+            if byte == 10:  # \n
+                line = buf.rstrip(b"\r")
+                buf = b""
+                self.last_client_line = time.time()
+                if self.hold:
+                    self.held.append((cid, line))
+                else:
+                    self.send_line(cid, line)
+            else:
+                buf += bytes([byte])
+        self.client_bufs[cid] = buf
+
+    def hold_clients(self):
+        self.hold += 1
+
+    def release_clients(self):
+        self.hold = max(0, self.hold - 1)
+        if not self.hold:
+            held, self.held = self.held, []
+            for cid, line in held:
+                if cid in self.owners:
+                    self.send_line(cid, line)
+
+    def client_busy(self):
+        with self.plock:
+            other = any(o not in ("internal", "sender") for o in self.pending)
+        return other or (time.time() - self.last_client_line) < 1.5
+
+
+GRBL_ERRORS = {
+    "1": "G-code word without a letter", "2": "bad number format", "3": "unknown $ command",
+    "8": "not idle ($ command while running)", "9": "locked – alarm active, unlock with $X",
+    "15": "jog target outside the machine travel", "16": "bad jog command",
+    "20": "unsupported G-code command", "22": "feed rate not set", "33": "invalid arc / target",
+}
+
+
+def grbl_error_text(r):
+    code = r.split(":")[-1].strip()
+    return f" ({GRBL_ERRORS[code]})" if code in GRBL_ERRORS else ""
+
+
+class TcpShare:
+    """Lets another program connect to the controller through this one."""
+
+    def __init__(self, hub, port=2323, allow_lan=False, log=print):
+        self.hub, self.log = hub, log
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("0.0.0.0" if allow_lan else "127.0.0.1", int(port)))
+        self.srv.listen(4)
+        self.srv.settimeout(0.5)
+        self.port = int(port)
+        self.conns = {}
+        self.alive = True
+        threading.Thread(target=self._accept, daemon=True).start()
+        log(f"Sharing the controller on TCP port {port}"
+            f"{' (whole network)' if allow_lan else ' (this PC only)'}")
+
+    def _accept(self):
+        while self.alive:
+            try:
+                c, addr = self.srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            cid = f"tcp:{addr[0]}:{addr[1]}"
+            c.settimeout(0.2)
+            self.conns[cid] = c
+
+            def send(line, c=c):
+                try:
+                    c.sendall((line + "\r\n").encode())
+                except OSError:
+                    pass
+            self.hub.owners[cid] = send
+            self.log(f"Program connected through share: {addr[0]}")
+            threading.Thread(target=self._client, args=(cid, c), daemon=True).start()
+
+    def _client(self, cid, c):
+        while self.alive and self.hub.alive:
+            try:
+                d = c.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not d:
+                break
+            self.hub.from_client(cid, _TELNET_RE.sub(b"", d))
+        self.hub.owners.pop(cid, None)
+        self.conns.pop(cid, None)
+        try:
+            c.close()
+        except OSError:
+            pass
+        self.log(f"Shared program disconnected ({cid[4:]})")
+
+    def close(self):
+        self.alive = False
+        for c in list(self.conns.values()):
+            try:
+                c.close()
+            except OSError:
+                pass
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+
+
+class GrblController:
+    """This program's view of a GRBL-compatible controller (through the Hub)."""
+
+    POS_RE = re.compile(r"(MPos|WPos):([-\d.]+),([-\d.]+),([-\d.]+)")
+    WCO_RE = re.compile(r"WCO:([-\d.]+),([-\d.]+),([-\d.]+)")
+    PRB_RE = re.compile(r"\[PRB:([-\d.]+),([-\d.]+),([-\d.]+)(?:,[-\d.]+)*:(\d)\]")
+
+    def __init__(self, transport, log=print):
+        self.log = log
+        self.hub = Hub(transport, log)
+        self.wco = (0.0, 0.0, 0.0)
+        self.name = transport.name
+        self.share = None
+        time.sleep(0.3)
+        try:
+            self.send("", timeout=4)          # GRBL answers ok to an empty line
+        except Exception:
+            self.hub.close()
+            raise RuntimeError(f"No GRBL reply from {self.name}. Check the baud rate "
+                               "(115200 is usual) and that it is a GRBL/grblHAL/FluidNC board.")
+        try:
+            self.position()
+        except Exception:
+            pass
+
+    @property
+    def state(self):
+        return self.hub.state
+
+    def close(self):
+        if self.share:
+            self.share.close()
+        self.hub.close()
+
+    def send(self, line, timeout=120.0):
+        return self.hub.command(line, timeout)
+
     def emergency_stop(self):
         try:
-            self.ser.write(b"!")
-            time.sleep(0.2)
-            self.ser.write(b"\x18")
+            self.hub.realtime(b"!")
+            time.sleep(0.25)
+            self.hub.realtime(b"\x18")
         except Exception:
             pass
 
     def wait_idle(self):
-        self.send("G4 P0.01")  # dwell = waits until motion is finished
+        self.send("G4 P0.01")
+
+    def last_position(self):
+        """Position from the newest status report (does not wait)."""
+        return self._parse_status(self.hub.status)
 
     def position(self):
-        """Current work position (x, y, z)."""
-        with self.lock:
-            self.ser.write(b"?")
-            end = time.time() + 2
-            while time.time() < end:
-                r = self._readline(0.5)
-                if r and r.startswith("<"):
-                    w = self.WCO_RE.search(r)
-                    if w:
-                        self.wco = tuple(float(v) for v in w.groups())
-                    m = self.POS_RE.search(r)
-                    if m:
-                        p = tuple(float(v) for v in m.groups()[1:])
-                        if m.group(1) == "MPos":
-                            p = tuple(a - b for a, b in zip(p, self.wco))
-                        return p
-        raise TimeoutError("No status report")
+        st = self.hub.request_status(1.0)
+        return self._parse_status(st)
+
+    def _parse_status(self, st):
+        if not st:
+            raise TimeoutError("No status report")
+        w = self.WCO_RE.search(st)
+        if w:
+            self.wco = tuple(float(v) for v in w.groups())
+        m = self.POS_RE.search(st)
+        if not m:
+            raise TimeoutError("Bad status report")
+        p = tuple(float(v) for v in m.groups()[1:])
+        if m.group(1) == "MPos":
+            p = tuple(a - b for a, b in zip(p, self.wco))
+        return p
 
     def move_xy(self, x, y, feed):
-        self.send(f"G90 G1 X{x:.3f} Y{y:.3f} F{feed:.0f}")
+        self.send(f"G21 G90 G1 X{x:.3f} Y{y:.3f} F{feed:.0f}")
 
     def move_z(self, z, feed=1500):
-        self.send(f"G90 G1 Z{z:.3f} F{feed:.0f}")
+        self.send(f"G21 G90 G1 Z{z:.3f} F{feed:.0f}")
 
     def probe_down(self, depth, feed):
         """G38.3 = probe toward, no alarm on miss. Returns (hit, z work)."""
-        lines = self.send(f"G91 G38.3 Z{-abs(depth):.3f} F{feed:.0f}")
+        lines = self.send(f"G21 G91 G38.3 Z{-abs(depth):.3f} F{feed:.0f}")
         self.send("G90")
         for ln in lines:
             m = self.PRB_RE.search(ln)
@@ -217,28 +726,59 @@ class GrblController:
         return False, self.position()[2]
 
     def set_work_zero_xy(self, x, y):
-        """Make the current work point (x, y) the new X0 Y0 in G54."""
         cur = self.position()
-        self.send(f"G10 L20 P1 X{cur[0] - x:.3f} Y{cur[1] - y:.3f}")
+        self.send(f"G21 G10 L20 P1 X{cur[0] - x:.3f} Y{cur[1] - y:.3f}")
 
     def set_work_z(self, z):
-        """Tell the controller the current Z is `z` (G10 L20)."""
-        self.send(f"G10 L20 P1 Z{z:.3f}")
+        self.send(f"G21 G10 L20 P1 Z{z:.3f}")
         self.position()
 
     def jog(self, dx, dy, dz, feed):
         self.send(f"$J=G91 G21 X{dx:.3f} Y{dy:.3f} Z{dz:.3f} F{feed:.0f}")
 
     def home(self):
-        """Run the homing cycle ($H). Needs homing enabled ($22=1) and switches."""
         self.send("$H", timeout=300)
         self.position()
 
+    def unlock(self):
+        self.send("$X")
+
     def go_to(self, x, y, safe_z):
-        """Lift to safe Z, rapid to (x, y) in work coordinates."""
-        self.send(f"G90 G0 Z{safe_z:.3f}")
-        self.send(f"G90 G0 X{x:.3f} Y{y:.3f}")
+        self.send(f"G21 G90 G0 Z{safe_z:.3f}")
+        self.send(f"G21 G90 G0 X{x:.3f} Y{y:.3f}")
         self.wait_idle()
+
+
+def detect_grbl_ports(baud=115200, log=print):
+    """Try each free COM port for a GRBL reply. Returns [(port, banner)]."""
+    found = []
+    for dev, desc in list_serial_ports():
+        try:
+            t = SerialTransport(dev, baud)
+        except PortBusyError:
+            log(f"  {dev}: in use by another program")
+            continue
+        except Exception as e:
+            log(f"  {dev}: {e}")
+            continue
+        try:
+            t.write(b"\r\n?")
+            end = time.time() + 1.5
+            data = b""
+            while time.time() < end:
+                data += t.read()
+                if b"<" in data or b"ok" in data or b"Grbl" in data:
+                    break
+            txt = data.decode(errors="ignore")
+            if "<" in txt or "ok" in txt or "Grbl" in txt:
+                st = re.search(r"<([A-Za-z]+)", txt)
+                found.append((dev, desc, st.group(1) if st else "GRBL"))
+                log(f"  {dev}: GRBL found ({desc})")
+            else:
+                log(f"  {dev}: no GRBL reply")
+        finally:
+            t.close()
+    return found
 
 
 class SimController:
@@ -246,6 +786,10 @@ class SimController:
 
     def __init__(self, log=print):
         self.log = log
+        self.hub = None
+        self.share = None
+        self.name = "Simulator"
+        self.state = "Idle"
         self.w = random.choice([1220, 1500, 2440])
         self.h = random.choice([610, 1000, 1220])
         self.cx = self.w / 2 + random.uniform(60, 400)
@@ -300,6 +844,9 @@ class SimController:
     def position(self):
         return (self.x, self.y, self.mz - self.wz)
 
+    def last_position(self):
+        return self.position()
+
     def move_xy(self, x, y, feed):
         if self.speed:
             time.sleep(self.speed)
@@ -329,6 +876,9 @@ class SimController:
         self.x += dx
         self.y += dy
         self.mz += dz
+
+    def unlock(self):
+        pass
 
     def home(self):
         time.sleep(0.5)
@@ -698,61 +1248,396 @@ def heat_color(t):
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
+
+# ==========================================================================
+# Tool-path preview
+# ==========================================================================
+def parse_toolpath(text, max_segs=200000):
+    """Returns list of (x0, y0, x1, y1, kind, line_index) where kind is
+    'rapid', 'cut' or 'move'. line_index counts sendable lines."""
+    segs = []
+    x = y = 0.0
+    mode = 0
+    torch = False
+    li = -1
+    for raw in text.splitlines():
+        line = _clean(raw)
+        if not line or line.startswith("%"):
+            continue
+        li += 1
+        words = WORD_RE.findall(line)
+        p = {}
+        for k, v in words:
+            if k == "G" and float(v) in (0, 1, 2, 3):
+                mode = int(float(v))
+            elif k == "M":
+                mv = int(float(v))
+                if mv in (3, 4):
+                    torch = True
+                elif mv == 5:
+                    torch = False
+            elif k not in "GMNOT":
+                p[k] = float(v)
+        if "G10" in line.replace(" ", "") or "G38" in line or "G28" in line or "G53" in line:
+            continue
+        if "X" in p or "Y" in p:
+            nx_, ny_ = p.get("X", x), p.get("Y", y)
+            kind = "rapid" if mode == 0 else ("cut" if torch else "move")
+            if mode in (2, 3) and ("I" in p or "J" in p):
+                cx, cy = x + p.get("I", 0.0), y + p.get("J", 0.0)
+                r = math.hypot(x - cx, y - cy)
+                a0 = math.atan2(y - cy, x - cx)
+                a1 = math.atan2(ny_ - cy, nx_ - cx)
+                sweep = (a1 - a0) if mode == 3 else (a0 - a1)
+                sweep %= 2 * math.pi
+                if sweep < 1e-9:
+                    sweep = 2 * math.pi
+                n = max(4, int(sweep * r / 3))
+                px, py = x, y
+                for k in range(1, n + 1):
+                    a = a0 + (sweep if mode == 3 else -sweep) * k / n
+                    qx, qy = cx + r * math.cos(a), cy + r * math.sin(a)
+                    segs.append((px, py, qx, qy, kind, li))
+                    px, py = qx, qy
+            else:
+                segs.append((x, y, nx_, ny_, kind, li))
+            x, y = nx_, ny_
+            if len(segs) > max_segs:
+                break
+    return segs
+
+
+def sendable_lines(text, dry_run=False):
+    """Clean lines for streaming (comments removed). Dry run removes M3/M4."""
+    out = []
+    for raw in text.splitlines():
+        line = _clean(raw)
+        if not line or line.startswith("%"):
+            continue
+        if dry_run and re.search(r"M0*[34](?!\d)", line):
+            line = re.sub(r"M0*[34](?!\d)", "", line)
+            line = re.sub(r"S[-+]?\d*\.?\d+", "", line).strip() or "(dry run: torch off)"
+            if line.startswith("("):
+                line = "G4 P0"
+        out.append(line)
+    return out
+
+
+# ==========================================================================
+# Built-in G-code sender (GRBL character-counting streaming)
+# ==========================================================================
+class Sender:
+    RX_SIZE = 120          # GRBL RX buffer is 128; keep a little margin
+
+    def __init__(self, ctrl, lines, log, on_progress, on_done):
+        self.c = ctrl
+        self.lines = lines
+        self.log = log
+        self.on_progress = on_progress
+        self.on_done = on_done
+        self.acked = 0
+        self.sent = 0
+        self.paused = False
+        self.stop_flag = threading.Event()
+        self.t0 = None
+        self.error = None
+
+    def start(self):
+        self.t0 = time.time()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def pause(self):
+        self.paused = True
+        if getattr(self.c, "hub", None):
+            self.c.hub.realtime(b"!")
+
+    def resume(self):
+        self.paused = False
+        if getattr(self.c, "hub", None):
+            self.c.hub.realtime(b"~")
+
+    def stop(self):
+        self.stop_flag.set()
+        if getattr(self.c, "hub", None):
+            self.c.emergency_stop()
+
+    def _run(self):
+        try:
+            if isinstance(self.c, SimController):
+                self._run_sim()
+            else:
+                self._run_grbl()
+        except Exception as e:
+            self.error = str(e)
+            file_log(traceback.format_exc())
+        finally:
+            self.on_done(self)
+
+    def _run_grbl(self):
+        hub = self.c.hub
+        q = queue.Queue()
+        hub.owners["sender"] = q.put
+        hub.events.append(q.put)
+        hub.hold_clients()
+        inflight = deque()
+        total = len(self.lines)
+        try:
+            while self.acked < total:
+                if self.stop_flag.is_set():
+                    self.error = "Stopped by user"
+                    return
+                while (self.sent < total and not self.paused and
+                       sum(inflight) + len(self.lines[self.sent]) + 1 <= self.RX_SIZE):
+                    ln = self.lines[self.sent]
+                    hub.send_line("sender", ln)
+                    inflight.append(len(ln) + 1)
+                    self.sent += 1
+                try:
+                    r = q.get(timeout=0.25)
+                except queue.Empty:
+                    if not hub.alive:
+                        raise RuntimeError("Connection lost")
+                    continue
+                if r == "ok" or r.startswith("error"):
+                    if inflight:
+                        inflight.popleft()
+                    self.acked += 1
+                    self.on_progress(self)
+                    if r.startswith("error"):
+                        bad = self.lines[self.acked - 1]
+                        hub.realtime(b"!")
+                        self.paused = True
+                        self.error = f"Line {self.acked}: '{bad}' -> {r}{grbl_error_text(r)}. Paused."
+                        self.log(self.error)
+                        while self.paused and not self.stop_flag.is_set():
+                            time.sleep(0.2)
+                        if self.stop_flag.is_set():
+                            return
+                        self.error = None
+                elif r.startswith("ALARM") or r in ("RESET", "LOST"):
+                    self.error = f"Job aborted: {r}"
+                    return
+                elif r.startswith("[MSG"):
+                    self.log(f"Controller {r}")
+            # wait for the machine to finish moving
+            while not self.stop_flag.is_set():
+                st = hub.request_status(1.0)
+                if st.startswith("<Idle"):
+                    break
+                time.sleep(0.3)
+        finally:
+            hub.owners.pop("sender", None)
+            if q.put in hub.events:
+                hub.events.remove(q.put)
+            hub.release_clients()
+
+    def _run_sim(self):
+        sim = self.c
+        mode = 0
+        for i, ln in enumerate(self.lines):
+            while self.paused and not self.stop_flag.is_set():
+                time.sleep(0.1)
+            if self.stop_flag.is_set():
+                self.error = "Stopped by user"
+                return
+            p = {}
+            for k, v in WORD_RE.findall(ln):
+                if k == "G" and float(v) in (0, 1, 2, 3):
+                    mode = int(float(v))
+                elif k not in "GMNOT":
+                    p[k] = float(v)
+            if ("X" in p or "Y" in p) and "G10" not in ln and "G38" not in ln:
+                nx_, ny_ = p.get("X", sim.x), p.get("Y", sim.y)
+                d = math.hypot(nx_ - sim.x, ny_ - sim.y)
+                feed = p.get("F", getattr(self, "_sim_feed", 3000))
+                self._sim_feed = feed
+                speed = 12000 if mode == 0 else max(feed, 300)      # mm/min
+                time.sleep(min(1.5, d / (speed / 60) / 6))          # 6x real time
+                sim.x, sim.y = nx_, ny_
+            elif "G4" in ln:
+                time.sleep(min(float(p.get("P", 0)), 0.3))
+            self.sent = self.acked = i + 1
+            self.on_progress(self)
+
+
+# ==========================================================================
+# Auto-update from GitHub
+# ==========================================================================
+class Updater:
+    def __init__(self, repo=GITHUB_REPO, branch=GITHUB_BRANCH, log=print):
+        self.repo, self.branch, self.log = repo, branch, log
+
+    def _get(self, url, binary=False, timeout=20):
+        req = urllib.request.Request(url, headers={
+            "User-Agent": f"PlasmaSheetFinder/{__version__}",
+            "Cache-Control": "no-cache", "Accept": "*/*"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read()
+        return data if binary else data.decode("utf-8", errors="replace")
+
+    def check(self):
+        """Returns info dict about the newest version, or None."""
+        if FROZEN:
+            rels = json.loads(self._get(
+                f"https://api.github.com/repos/{self.repo}/releases?per_page=30"))
+            best = None
+            for r in rels:
+                tag = r.get("tag_name", "")
+                if r.get("draft") or r.get("prerelease") or not tag.startswith(RELEASE_TAG_PREFIX):
+                    continue
+                asset = next((a for a in r.get("assets", [])
+                              if a.get("name", "").lower().endswith(".exe")), None)
+                ver = tag[len(RELEASE_TAG_PREFIX):]
+                if asset and (best is None or parse_ver(ver) > parse_ver(best["version"])):
+                    best = {"version": ver, "kind": "exe",
+                            "url": asset["browser_download_url"],
+                            "notes": (r.get("body") or "")[:600]}
+            return best
+        url = (f"https://raw.githubusercontent.com/{self.repo}/{self.branch}/"
+               f"{GITHUB_FILE}?t={int(time.time())}")
+        txt = self._get(url)
+        m = re.search(r'^__version__\s*=\s*"([^"]+)"', txt, re.M)
+        if not m:
+            return None
+        return {"version": m.group(1), "kind": "py", "text": txt, "notes": ""}
+
+    @staticmethod
+    def is_newer(info):
+        return bool(info) and parse_ver(info["version"]) > parse_ver(__version__)
+
+    def install(self, info):
+        """Install the update and start the new version. Caller then exits."""
+        if info["kind"] == "py":
+            txt = info["text"]
+            compile(txt, GITHUB_FILE, "exec")                  # refuse a broken download
+            target = os.path.abspath(__file__)
+            with open(target, encoding="utf-8", errors="ignore") as f:
+                old = f.read()
+            with open(target + ".bak", "w", encoding="utf-8") as f:
+                f.write(old)
+            tmp = target + ".new"
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(txt)
+            os.replace(tmp, target)
+            subprocess.Popen([sys.executable] + sys.argv, creationflags=NO_WINDOW,
+                             close_fds=True, cwd=os.getcwd())
+            return
+        # exe: download next to the running exe, swap it after we exit
+        exe = sys.executable
+        new = exe + ".new"
+        data = self._get(info["url"], binary=True, timeout=120)
+        if len(data) < 1_000_000 or data[:2] != b"MZ":
+            raise RuntimeError("Downloaded file does not look like a program – update cancelled.")
+        with open(new, "wb") as f:
+            f.write(data)
+        bat = os.path.join(tempfile.gettempdir(), "plasma_sheet_finder_update.bat")
+        pid = os.getpid()
+        with open(bat, "w") as f:
+            f.write(f'''@echo off
+:wait
+tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait)
+copy /y "{exe}" "{exe}.bak" >nul
+move /y "{new}" "{exe}" >nul
+start "" "{exe}"
+del "%~f0"
+''')
+        subprocess.Popen(["cmd", "/c", bat], creationflags=NO_WINDOW, close_fds=True)
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Plasma Sheet Finder")
-        self.geometry("1250x800")
-        self.minsize(1050, 650)
+        self.title(f"{APP_NAME}  v{__version__}")
+        self.geometry("1300x840")
+        self.minsize(1080, 680)
         self.ctrl = None
         self.probe = ProbeSettings()
         self.torch = TorchSettings()
         self.chart = [list(r) for r in DEFAULT_CUT_CHART]
+        self.conn = {"mode": "sim", "port": "", "baud": "115200", "host": "192.168.0.1",
+                     "tcp_port": "23", "reset": False, "keep_trying": True,
+                     "share": False, "share_port": "2323", "share_lan": False,
+                     "auto_update": True, "auto_connect": False}
         self.points = []
         self.result = None
         self.hmap = None
         self.gcode_in = None
         self.gcode_path = None
+        self.run_text = None
+        self.run_name = ""
+        self.run_segs = []
+        self.sender = None
         self.sheet_top_z = None
         self.slat_z = None
         self.worker = None
+        self.connecting = False
+        self.retry_job = None
+        self.update_info = None
         self.stop_event = threading.Event()
         self.msgs = queue.Queue()
+        self.report_callback_exception = self._tk_error
         self._load_config()
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll)
+        self.log(f"{APP_NAME} v{__version__}  –  log file: {LOG_PATH}")
+        if serial is None and not FROZEN:
+            threading.Thread(target=lambda: (ensure_pyserial(self.log),
+                                             self.call(self._refresh_ports)), daemon=True).start()
+        if self.conn.get("auto_update", True):
+            self.after(2500, lambda: self._check_update(silent=True))
+        if self.conn.get("auto_connect") and self.conn.get("mode") != "sim":
+            self.after(800, self._connect)
+
+    def _tk_error(self, exc, val, tb):
+        file_log("".join(traceback.format_exception(exc, val, tb)))
+        self.log(f"ERROR: {val}")
 
     # ------------------------------------------------------------ config
     def _load_config(self):
-        try:
-            with open(CONFIG_PATH) as f:
-                cfg = json.load(f)
+        for path in (CONFIG_PATH, OLD_CONFIG_PATH):
+            try:
+                with open(path) as f:
+                    cfg = json.load(f)
+            except Exception:
+                continue
             for obj, key in [(self.probe, "probe"), (self.torch, "torch")]:
                 for k, v in cfg.get(key, {}).items():
                     if hasattr(obj, k):
                         setattr(obj, k, v)
             if cfg.get("chart"):
                 self.chart = cfg["chart"]
-        except Exception:
-            pass
+            self.conn.update(cfg.get("connection", {}))
+            break
 
     def _save_config(self):
         try:
             self._read_vars()
-        except ValueError:
+        except (ValueError, AttributeError):
+            pass
+        try:
+            self._read_conn_vars()
+        except AttributeError:
             pass
         try:
             with open(CONFIG_PATH, "w") as f:
-                json.dump({"probe": asdict(self.probe), "torch": asdict(self.torch),
-                           "chart": self.chart}, f, indent=2)
+                json.dump({"version": __version__, "probe": asdict(self.probe),
+                           "torch": asdict(self.torch), "chart": self.chart,
+                           "connection": self.conn}, f, indent=2)
         except Exception as e:
-            print("Could not save config:", e)
+            file_log(f"Could not save config: {e}")
 
     def _on_close(self):
+        if self.sender and self.sender.acked < len(self.sender.lines):
+            if not messagebox.askyesno("Job running", "A job is running. Stop it and quit?"):
+                return
+            self.sender.stop()
         self._save_config()
         if self.ctrl:
-            self.ctrl.close()
+            try:
+                self.ctrl.close()
+            except Exception:
+                pass
         self.destroy()
 
     # ------------------------------------------------------------ layout
@@ -762,6 +1647,9 @@ class App(tk.Tk):
             style.theme_use("clam")
         except tk.TclError:
             pass
+        style.configure("Big.TButton", font=("Segoe UI", 11, "bold"), padding=6)
+        style.configure("Horizontal.TProgressbar", background="#2e7d32", troughcolor="#d0d0d0",
+                        thickness=14)
         left = ttk.Frame(self, padding=8)
         left.pack(side="left", fill="y")
         right = ttk.Frame(self, padding=(0, 8, 8, 8))
@@ -770,18 +1658,18 @@ class App(tk.Tk):
 
         self.nb = ttk.Notebook(right)
         self.nb.pack(fill="both", expand=True)
-        self.tab_sheet = ttk.Frame(self.nb, padding=6)
-        self.tab_torch = ttk.Frame(self.nb, padding=6)
-        self.tab_map = ttk.Frame(self.nb, padding=6)
-        self.tab_gc = ttk.Frame(self.nb, padding=6)
-        self.nb.add(self.tab_sheet, text="  Sheet  ")
-        self.nb.add(self.tab_torch, text="  Torch height  ")
-        self.nb.add(self.tab_map, text="  Height map  ")
-        self.nb.add(self.tab_gc, text="  G-code  ")
-        self._build_sheet_tab(self.tab_sheet)
-        self._build_torch_tab(self.tab_torch)
-        self._build_map_tab(self.tab_map)
-        self._build_gcode_tab(self.tab_gc)
+        tabs = [("tab_sheet", "  Sheet  ", self._build_sheet_tab),
+                ("tab_torch", "  Torch height  ", self._build_torch_tab),
+                ("tab_map", "  Height map  ", self._build_map_tab),
+                ("tab_gc", "  G-code  ", self._build_gcode_tab),
+                ("tab_run", "  ▶ Run  ", self._build_run_tab),
+                ("tab_conn", "  Connection & updates  ", self._build_conn_tab)]
+        for attr, text, builder in tabs:
+            f = ttk.Frame(self.nb, padding=6)
+            setattr(self, attr, f)
+            self.nb.add(f, text=text)
+        for attr, text, builder in tabs:
+            builder(getattr(self, attr))
 
         self.log_txt = tk.Text(right, height=8, bg="#111", fg="#ddd",
                                font=("Consolas", 9))
@@ -796,25 +1684,24 @@ class App(tk.Tk):
         return len(items)
 
     def _build_left(self, left):
-        con = ttk.LabelFrame(left, text="Connection", padding=6)
+        con = ttk.LabelFrame(left, text="Machine", padding=6)
         con.pack(fill="x", pady=4)
-        self.port_var = tk.StringVar()
-        self.baud_var = tk.StringVar(value="115200")
-        self.sim_var = tk.BooleanVar(value=True)
-        self.port_cb = ttk.Combobox(con, textvariable=self.port_var, width=16)
-        self.port_cb.grid(row=0, column=0, columnspan=2, sticky="ew")
-        ttk.Button(con, text="↻", width=3, command=self._refresh_ports).grid(row=0, column=2)
-        ttk.Label(con, text="Baud").grid(row=1, column=0, sticky="w")
-        ttk.Entry(con, textvariable=self.baud_var, width=9).grid(row=1, column=1, sticky="w")
-        ttk.Checkbutton(con, text="Simulator", variable=self.sim_var).grid(row=1, column=2)
-        self.con_btn = ttk.Button(con, text="Connect", command=self._toggle_connect)
-        self.con_btn.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(4, 0))
-        self._refresh_ports()
+        self.conn_lbl = ttk.Label(con, text="Not connected", foreground="#c62828",
+                                  font=("Segoe UI", 10, "bold"), wraplength=210)
+        self.conn_lbl.pack(anchor="w")
+        self.con_btn = ttk.Button(con, text="Connect", style="Big.TButton",
+                                  command=self._toggle_connect)
+        self.con_btn.pack(fill="x", pady=(4, 2))
+        ttk.Button(con, text="Unlock ($X)", command=self._unlock).pack(fill="x")
+        ttk.Label(con, text="Port, sharing, updates:\nConnection & updates tab",
+                  foreground="#888").pack(anchor="w", pady=(4, 0))
 
         pos = ttk.LabelFrame(left, text="Position (work)", padding=6)
         pos.pack(fill="x", pady=4)
         self.pos_lbl = ttk.Label(pos, text="X  -\nY  -\nZ  -", font=("Consolas", 13))
         self.pos_lbl.pack(anchor="w")
+        self.state_lbl = ttk.Label(pos, text="", font=("Consolas", 10))
+        self.state_lbl.pack(anchor="w")
 
         jog = ttk.LabelFrame(left, text="Jog", padding=6)
         jog.pack(fill="x", pady=4)
@@ -830,6 +1717,11 @@ class App(tk.Tk):
         ttk.Label(jog, text="Step mm").grid(row=3, column=0, columnspan=2, sticky="w")
         ttk.Combobox(jog, textvariable=self.jog_step, width=6,
                      values=["0.1", "1", "5", "10", "50", "100"]).grid(row=3, column=2, columnspan=2)
+        ttk.Label(jog, text="Arrow keys / PgUp PgDn jog\nwhen the window has focus",
+                  foreground="#888").grid(row=4, column=0, columnspan=4, sticky="w")
+        for key, d in [("<Left>", (-1, 0, 0)), ("<Right>", (1, 0, 0)), ("<Up>", (0, 1, 0)),
+                       ("<Down>", (0, -1, 0)), ("<Prior>", (0, 0, 1)), ("<Next>", (0, 0, -1))]:
+            self.bind(key, lambda e, d=d: self._key_jog(e, *d))
 
         home = ttk.LabelFrame(left, text="Home", padding=6)
         home.pack(fill="x", pady=4)
@@ -840,9 +1732,8 @@ class App(tk.Tk):
         stop = tk.Button(left, text="STOP", bg="#c62828", fg="white",
                          font=("Arial", 14, "bold"), command=self._stop)
         stop.pack(fill="x", pady=(10, 4), ipady=6)
-        ttk.Label(left, text="Plasma is never fired by\nthis program – probing only.",
-                  foreground="#888", justify="center").pack(pady=4)
-
+        self.bind("<Escape>", lambda e: self._stop())
+        ttk.Label(left, text="Esc = STOP", foreground="#888").pack()
     # ---------- Sheet tab ----------
     def _build_sheet_tab(self, tab):
         side = ttk.Frame(tab)
@@ -999,55 +1890,358 @@ class App(tk.Tk):
         ttk.Label(r, text="Segment length (mm)").pack(side="left")
         self.opt_seg = tk.StringVar(value="10")
         ttk.Entry(r, textvariable=self.opt_seg, width=6).pack(side="right")
-        ttk.Button(side, text="▶  Process & save…", command=self._process_gcode).pack(fill="x")
+        ttk.Button(side, text="Process & save…", command=self._process_gcode).pack(fill="x")
+        ttk.Button(side, text="▶  Send to Run tab", command=self._run_use_processed).pack(fill="x", pady=2)
         ttk.Label(side, text="Input: mm, absolute (G90),\nM3 = torch on, M5 = off,\n"
-                  "X0 Y0 = sheet lower-left.\nI/J arcs (no R).\n\nRun the result on your\n"
-                  "usual sender after you\nset X0 Y0 at the corner.",
+                  "X0 Y0 = sheet lower-left.\nI/J arcs (no R).\n\nRun the result from the\n"
+                  "▶ Run tab (or your own\nsender) after you set\nX0 Y0 at the corner.",
                   foreground="#888", justify="left").pack(anchor="w", pady=8)
         self.gc_stats = ttk.Label(main, text="", font=("Consolas", 11), justify="left")
         self.gc_stats.pack(anchor="w")
         self.gc_txt = tk.Text(main, bg="#161616", fg="#9fe39f", font=("Consolas", 9), wrap="none")
         self.gc_txt.pack(fill="both", expand=True, pady=6)
 
+    # ---------- Run tab (built-in sender) ----------
+    def _build_run_tab(self, tab):
+        side = ttk.Frame(tab)
+        side.pack(side="left", fill="y")
+        main = ttk.Frame(tab)
+        main.pack(side="right", fill="both", expand=True, padx=(8, 0))
+        f = ttk.LabelFrame(side, text="Program", padding=6)
+        f.pack(fill="x")
+        ttk.Button(f, text="Load G-code…", command=self._run_load).pack(fill="x")
+        ttk.Button(f, text="Use processed file (G-code tab)",
+                   command=self._run_use_processed).pack(fill="x", pady=2)
+        self.run_file_lbl = ttk.Label(f, text="(none)", foreground="#888", wraplength=210)
+        self.run_file_lbl.pack(anchor="w")
+        self.dry_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Dry run (torch never fires)",
+                        variable=self.dry_var).pack(anchor="w", pady=(4, 0))
+
+        c = ttk.LabelFrame(side, text="Control", padding=6)
+        c.pack(fill="x", pady=6)
+        self.run_btn = ttk.Button(c, text="▶  Start", style="Big.TButton", command=self._run_start)
+        self.run_btn.pack(fill="x")
+        self.pause_btn = ttk.Button(c, text="❚❚  Pause", command=self._run_pause)
+        self.pause_btn.pack(fill="x", pady=2)
+        ttk.Button(c, text="■  Stop job", command=self._run_stop).pack(fill="x")
+
+        fo = ttk.LabelFrame(side, text="Feed override", padding=6)
+        fo.pack(fill="x")
+        row = ttk.Frame(fo)
+        row.pack(fill="x")
+        for txt, b in [("−10%", b"\x92"), ("100%", b"\x90"), ("+10%", b"\x91")]:
+            ttk.Button(row, text=txt, width=6,
+                       command=lambda b=b: self._realtime(b)).pack(side="left", expand=True, fill="x")
+        self.ov_lbl = ttk.Label(fo, text="Feed 100%", font=("Consolas", 10))
+        self.ov_lbl.pack(anchor="w", pady=(4, 0))
+
+        ttk.Label(side, text="Runs the cut file from this\nprogram – your other plasma\n"
+                  "software does not need the\nCOM port while this runs.\n\n"
+                  "Check X0 Y0 and Z before\nstarting a real cut.",
+                  foreground="#888", justify="left").pack(anchor="w", pady=8)
+
+        self.run_stats = ttk.Label(main, text="Load a G-code file to run it here.",
+                                   font=("Consolas", 11), justify="left")
+        self.run_stats.pack(anchor="w")
+        self.run_prog = ttk.Progressbar(main, maximum=1000)
+        self.run_prog.pack(fill="x", pady=4)
+        self.run_canvas = tk.Canvas(main, bg="#1e1e1e", highlightthickness=0)
+        self.run_canvas.pack(fill="both", expand=True)
+        self.run_canvas.bind("<Configure>", lambda e: self._draw_run())
+
+    # ---------- Connection tab ----------
+    def _build_conn_tab(self, tab):
+        cfg = self.conn
+        col1 = ttk.Frame(tab)
+        col1.pack(side="left", fill="y")
+        col2 = ttk.Frame(tab)
+        col2.pack(side="left", fill="both", expand=True, padx=(10, 0))
+
+        m = ttk.LabelFrame(col1, text="How to connect", padding=8)
+        m.pack(fill="x")
+        self.mode_var = tk.StringVar(value=cfg["mode"])
+        for val, txt in [("serial", "USB / COM port"),
+                         ("network", "Network (FluidNC / grblHAL WiFi or Ethernet)"),
+                         ("sim", "Simulator (no machine)")]:
+            ttk.Radiobutton(m, text=txt, value=val, variable=self.mode_var).pack(anchor="w")
+
+        s = ttk.LabelFrame(col1, text="COM port", padding=8)
+        s.pack(fill="x", pady=6)
+        self.port_var = tk.StringVar(value=cfg["port"])
+        self.port_cb = ttk.Combobox(s, textvariable=self.port_var, width=34)
+        self.port_cb.grid(row=0, column=0, columnspan=3, sticky="ew")
+        ttk.Button(s, text="Refresh", command=self._refresh_ports).grid(row=1, column=0, sticky="ew", pady=2)
+        ttk.Button(s, text="Find GRBL", command=self._detect).grid(row=1, column=1, sticky="ew", pady=2)
+        ttk.Button(s, text="Release port", command=self._release).grid(row=1, column=2, sticky="ew", pady=2)
+        ttk.Label(s, text="Baud").grid(row=2, column=0, sticky="w")
+        self.baud_var = tk.StringVar(value=cfg["baud"])
+        ttk.Combobox(s, textvariable=self.baud_var, width=10,
+                     values=["115200", "250000", "230400", "57600", "38400", "9600"]
+                     ).grid(row=2, column=1, sticky="w")
+        self.reset_var = tk.BooleanVar(value=cfg["reset"])
+        self.keep_var = tk.BooleanVar(value=cfg["keep_trying"])
+        self.autocon_var = tk.BooleanVar(value=cfg["auto_connect"])
+        ttk.Checkbutton(s, text="Reset controller on connect", variable=self.reset_var
+                        ).grid(row=3, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(s, text="Port busy? Keep trying until it is free (take turns)",
+                        variable=self.keep_var).grid(row=4, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(s, text="Connect when the program starts", variable=self.autocon_var
+                        ).grid(row=5, column=0, columnspan=3, sticky="w")
+        ttk.Label(s, text="You can also type the port, e.g. COM7.\nNot listed? Check the USB "
+                  "cable and Device\nManager > Ports (COM & LPT).",
+                  foreground="#888").grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        n = ttk.LabelFrame(col1, text="Network controller", padding=8)
+        n.pack(fill="x")
+        self.host_var = tk.StringVar(value=cfg["host"])
+        self.tport_var = tk.StringVar(value=cfg["tcp_port"])
+        ttk.Label(n, text="IP address").grid(row=0, column=0, sticky="w")
+        ttk.Entry(n, textvariable=self.host_var, width=18).grid(row=0, column=1)
+        ttk.Label(n, text="Port").grid(row=1, column=0, sticky="w")
+        ttk.Entry(n, textvariable=self.tport_var, width=8).grid(row=1, column=1, sticky="w")
+        ttk.Label(n, text="FluidNC/grblHAL take a network connection\nwhile USB is used by "
+                  "another program.", foreground="#888").grid(row=2, column=0, columnspan=2, sticky="w")
+
+        sh = ttk.LabelFrame(col2, text="Share the machine with another program", padding=8)
+        sh.pack(fill="x")
+        self.share_var = tk.BooleanVar(value=cfg["share"])
+        self.share_port_var = tk.StringVar(value=cfg["share_port"])
+        self.share_lan_var = tk.BooleanVar(value=cfg["share_lan"])
+        ttk.Checkbutton(sh, text="Share on TCP port", variable=self.share_var).grid(row=0, column=0, sticky="w")
+        ttk.Entry(sh, textvariable=self.share_port_var, width=7).grid(row=0, column=1, sticky="w")
+        ttk.Checkbutton(sh, text="Allow other computers on the network",
+                        variable=self.share_lan_var).grid(row=1, column=0, columnspan=2, sticky="w")
+        ttk.Label(sh, justify="left", foreground="#888", text=(
+            "Only one program can open a COM port. Ways to use both:\n"
+            " 1. Run the cut from the ▶ Run tab here – no other program needed.\n"
+            " 2. Share: this program holds the port; a program that can connect to\n"
+            "    GRBL over TCP/telnet connects to 127.0.0.1 : this port instead.\n"
+            "    While this program probes, the other program's commands wait.\n"
+            " 3. Take turns: press 'Release port', connect the other program,\n"
+            "    disconnect it when done – with 'Keep trying' this program\n"
+            "    reconnects by itself.")).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        u = ttk.LabelFrame(col2, text="Updates", padding=8)
+        u.pack(fill="x", pady=6)
+        self.ver_lbl = ttk.Label(u, text=f"This version: {__version__}"
+                                 f"{'  (exe)' if FROZEN else ''}", font=("Segoe UI", 10, "bold"))
+        self.ver_lbl.grid(row=0, column=0, columnspan=3, sticky="w")
+        self.upd_lbl = ttk.Label(u, text="", foreground="#888", wraplength=430)
+        self.upd_lbl.grid(row=1, column=0, columnspan=3, sticky="w")
+        ttk.Button(u, text="Check for updates", command=lambda: self._check_update(False)
+                   ).grid(row=2, column=0, sticky="ew", pady=4)
+        self.upd_btn = ttk.Button(u, text="Install update", command=self._install_update,
+                                  state="disabled")
+        self.upd_btn.grid(row=2, column=1, sticky="ew", padx=4)
+        ttk.Button(u, text="Open on GitHub", command=lambda: webbrowser.open(
+            f"https://github.com/{GITHUB_REPO}")).grid(row=2, column=2, sticky="ew")
+        self.autoupd_var = tk.BooleanVar(value=cfg["auto_update"])
+        ttk.Checkbutton(u, text="Check for updates when the program starts",
+                        variable=self.autoupd_var).grid(row=3, column=0, columnspan=3, sticky="w")
+
+        lg = ttk.LabelFrame(col2, text="Help", padding=8)
+        lg.pack(fill="x")
+        ttk.Button(lg, text="Open log / settings folder", command=self._open_app_dir).pack(anchor="w")
+        ttk.Label(lg, foreground="#888", text=f"{APP_DIR}").pack(anchor="w")
+        self._refresh_ports()
+
     # ------------------------------------------------------------ helpers
     def log(self, msg):
+        file_log(msg)
         self.msgs.put(("log", msg))
 
     def call(self, fn):
         self.msgs.put(("call", fn))
 
+    def _is_sim(self):
+        return isinstance(self.ctrl, SimController) or (
+            self.ctrl is None and self.mode_var.get() == "sim")
+
+    def _read_conn_vars(self):
+        self.conn.update({
+            "mode": self.mode_var.get(), "port": port_from_label(self.port_var.get()),
+            "baud": self.baud_var.get().strip(), "host": self.host_var.get().strip(),
+            "tcp_port": self.tport_var.get().strip(), "reset": self.reset_var.get(),
+            "keep_trying": self.keep_var.get(), "share": self.share_var.get(),
+            "share_port": self.share_port_var.get().strip(), "share_lan": self.share_lan_var.get(),
+            "auto_update": self.autoupd_var.get(), "auto_connect": self.autocon_var.get()})
+
     def _refresh_ports(self):
-        ports = []
-        if serial is not None:
-            ports = [p.device for p in serial.tools.list_ports.comports()]
-        self.port_cb["values"] = ports
-        if ports and not self.port_var.get():
-            self.port_var.set(ports[0])
+        ports = list_serial_ports()
+        labels = [port_label(d, desc) for d, desc in ports]
+        self.port_cb["values"] = labels
+        cur = port_from_label(self.port_var.get())
+        if cur:
+            match = [l for l in labels if port_from_label(l) == cur]
+            if match:
+                self.port_var.set(match[0])
+        elif labels:
+            self.port_var.set(labels[0])
+        if serial is None:
+            self.log("No COM port list yet: pyserial is not installed (installing…).")
+        elif not ports:
+            self.log("No COM ports found. Plug in the USB cable, then press Refresh.")
+        else:
+            self.log("COM ports: " + ", ".join(labels))
+
+    def _detect(self):
+        if self.ctrl and not self._is_sim():
+            messagebox.showinfo("Connected", "Disconnect first.")
+            return
+        baud = self.baud_var.get()
+
+        def job():
+            self.log("Looking for GRBL on every free COM port…")
+            found = detect_grbl_ports(int(baud), self.log)
+            if found:
+                dev, desc, st = found[0]
+                self.call(lambda: (self.port_var.set(port_label(dev, desc)),
+                                   self.mode_var.set("serial")))
+                self.log(f"Using {dev} ({desc}) – press Connect.")
+            else:
+                self.log("No free port answered like GRBL. If your plasma software has it "
+                         "open, close it there or use Keep trying.")
+        self._run_job(job, need_ctrl=False)
 
     def _toggle_connect(self):
-        if self.ctrl:
-            self.ctrl.close()
-            self.ctrl = None
-            self.con_btn.config(text="Connect")
-            self.log("Disconnected")
+        if self.ctrl or self.retry_job:
+            self._disconnect()
+        else:
+            self._connect()
+
+    def _set_conn_label(self, text, color):
+        self.conn_lbl.config(text=text, foreground=color)
+
+    def _connect(self):
+        if self.connecting or self.ctrl:
             return
-        try:
-            if self.sim_var.get():
-                self.ctrl = SimController(log=self.log)
-                self.ctrl.speed = 0.01
-            else:
-                self.ctrl = GrblController(self.port_var.get(),
-                                           int(self.baud_var.get()), log=self.log)
-            self.con_btn.config(text="Disconnect")
-            self.log("Connected")
-            self.points.clear()
-            self.result = None
-            self._draw()
-        except Exception as e:
-            messagebox.showerror("Connect failed", str(e))
+        self._read_conn_vars()
+        cfg = dict(self.conn)
+        self.connecting = True
+        self.con_btn.config(text="Cancel")
+        self._set_conn_label("Connecting…", "#b26a00")
+
+        def job():
+            try:
+                if cfg["mode"] == "sim":
+                    ctrl = SimController(log=self.log)
+                    ctrl.speed = 0.01
+                elif cfg["mode"] == "network":
+                    ctrl = GrblController(TcpTransport(cfg["host"], cfg["tcp_port"]), log=self.log)
+                else:
+                    if not cfg["port"]:
+                        raise RuntimeError("Pick a COM port on the Connection & updates tab.")
+                    ctrl = GrblController(SerialTransport(cfg["port"], cfg["baud"], cfg["reset"]),
+                                          log=self.log)
+                if cfg["share"] and ctrl.hub:
+                    try:
+                        ctrl.share = TcpShare(ctrl.hub, cfg["share_port"], cfg["share_lan"], self.log)
+                    except OSError as e:
+                        self.log(f"Could not share on port {cfg['share_port']}: {e}")
+                if ctrl.hub:
+                    ctrl.hub.events.append(lambda ev: ev == "LOST" and self.call(self._on_lost))
+                self.call(lambda: self._connected(ctrl))
+            except PortBusyError as e:
+                self.call(lambda: self._busy_port(str(e), cfg))
+            except Exception as e:
+                msg = str(e)
+                file_log(traceback.format_exc())
+                self.call(lambda: self._connect_failed(msg))
+        threading.Thread(target=job, daemon=True).start()
+
+    def _connected(self, ctrl):
+        self.connecting = False
+        if self.retry_job is None and self.con_btn.cget("text") != "Cancel":
+            ctrl.close()          # cancelled meanwhile
+            return
+        self.retry_job = None
+        self.ctrl = ctrl
+        self.con_btn.config(text="Disconnect")
+        self._set_conn_label(f"Connected: {ctrl.name}", "#2e7d32")
+        self.log(f"Connected to {ctrl.name}")
+        self.points.clear()
+        self._draw()
+
+    def _busy_port(self, msg, cfg):
+        self.connecting = False
+        if cfg["keep_trying"] and self.con_btn.cget("text") == "Cancel":
+            self._set_conn_label(f"Waiting for {cfg['port']} to be free…", "#b26a00")
+            if not self.retry_job:
+                self.log(msg)
+                self.log("Will connect as soon as the other program lets go of the port.")
+            self.retry_job = self.after(3000, self._retry)
+        else:
+            self._connect_failed(msg)
+
+    def _retry(self):
+        if self.retry_job:
+            self._connect()
+
+    def _connect_failed(self, msg):
+        self.connecting = False
+        self.retry_job = None
+        self.con_btn.config(text="Connect")
+        self._set_conn_label("Not connected", "#c62828")
+        self.log(f"Connect failed: {msg}")
+        messagebox.showerror("Connect failed", msg)
+
+    def _on_lost(self):
+        if self.ctrl:
+            self.log("Connection lost.")
+            self._disconnect(quiet=True)
+            if self.conn.get("keep_trying") and self.conn.get("mode") == "serial":
+                self.log("Trying to reconnect…")
+                self._connect()
+
+    def _disconnect(self, quiet=False):
+        if self.retry_job:
+            try:
+                self.after_cancel(self.retry_job)
+            except Exception:
+                pass
+        self.retry_job = None
+        if self.sender and self.sender.acked < len(self.sender.lines):
+            self.sender.stop()
+        if self.ctrl:
+            try:
+                self.ctrl.close()
+            except Exception:
+                pass
+        self.ctrl = None
+        self.connecting = False
+        self.con_btn.config(text="Connect")
+        self._set_conn_label("Not connected", "#c62828")
+        if not quiet:
+            self.log("Disconnected – the port is free for other programs.")
+
+    def _release(self):
+        keep = self.keep_var.get()
+        self._disconnect()
+        if keep:
+            self.log("Port released. Connect your other program now. When it disconnects, "
+                     "press Connect here (or tick 'Keep trying' and press Connect – it waits).")
+
+    def _unlock(self):
+        if not self.ctrl:
+            return
+        self._run_job(lambda: (self.ctrl.unlock(), self.log("Unlocked ($X)")))
+
+    def _realtime(self, b):
+        if self.ctrl and getattr(self.ctrl, "hub", None):
+            self.ctrl.hub.realtime(b)
+
+    def _key_jog(self, ev, dx, dy, dz):
+        if isinstance(ev.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox, ttk.Treeview)):
+            return
+        self._jog(dx, dy, dz)
 
     def _jog(self, dx, dy, dz):
-        if not self.ctrl or self._busy():
+        if not self.ctrl or self._busy() or self._job_running():
+            return
+        hub = getattr(self.ctrl, "hub", None)
+        if hub and hub.client_busy():
+            self.log("The other program is using the machine – jog blocked.")
             return
         try:
             st = float(self.jog_step.get())
@@ -1058,6 +2252,10 @@ class App(tk.Tk):
 
     def _busy(self):
         return self.worker is not None and self.worker.is_alive()
+
+    def _job_running(self):
+        return self.sender is not None and self.sender.acked < len(self.sender.lines) \
+            and not self.sender.stop_flag.is_set() and self.sender.error is None
 
     def _read_vars(self):
         for k, v in self.pvars.items():
@@ -1071,12 +2269,18 @@ class App(tk.Tk):
             v.set(str(getattr(self.torch, k)))
 
     def _run_job(self, fn, need_ctrl=True):
-        """Run fn in a worker thread with stop support."""
+        """Run fn in a worker thread with stop support. Other programs sharing
+        the connection wait while it runs."""
         if need_ctrl and not self.ctrl:
-            messagebox.showwarning("Not connected", "Connect first.")
+            messagebox.showwarning("Not connected", "Connect first (left panel).")
             return False
-        if self._busy():
+        if self._busy() or self._job_running():
             self.log("Busy – wait or press STOP.")
+            return False
+        hub = getattr(self.ctrl, "hub", None) if need_ctrl else None
+        if hub and hub.client_busy():
+            messagebox.showwarning("Machine in use", "The other program connected through the "
+                                   "share is sending commands. Wait until it is idle.")
             return False
         try:
             self._read_vars()
@@ -1086,13 +2290,18 @@ class App(tk.Tk):
         self.stop_event.clear()
 
         def wrap():
+            if hub:
+                hub.hold_clients()
             try:
                 fn()
             except StopRequested:
                 self.log("Stopped by user")
             except Exception as e:
+                file_log(traceback.format_exc())
                 self.log(f"ERROR: {e}")
             finally:
+                if hub:
+                    hub.release_clients()
                 self.call(self._draw)
 
         self.worker = threading.Thread(target=wrap, daemon=True)
@@ -1100,13 +2309,230 @@ class App(tk.Tk):
         return True
 
     def _confirm_real(self, what):
-        if self.sim_var.get():
+        if self._is_sim():
             return True
         return messagebox.askokcancel(
             "Check before moving",
-            f"{what}\n\n• Plasma is OFF – this program never fires it\n"
+            f"{what}\n\n• Plasma will NOT fire\n"
             "• Probe / ohmic input is connected\n"
             "• Torch is at a safe height, path is clear\n\nContinue?")
+
+    def _open_app_dir(self):
+        try:
+            if IS_WIN:
+                os.startfile(APP_DIR)
+            else:
+                webbrowser.open("file://" + APP_DIR)
+        except Exception as e:
+            self.log(str(e))
+
+    # ------------------------------------------------------------ updates
+    def _check_update(self, silent=False):
+        def job():
+            try:
+                info = Updater(log=self.log).check()
+            except Exception as e:
+                msg = f"Update check failed: {e}"
+                self.call(lambda: self.upd_lbl.config(text=msg))
+                if not silent:
+                    self.log(msg)
+                return
+            self.call(lambda: self._update_checked(info, silent))
+        threading.Thread(target=job, daemon=True).start()
+        if not silent:
+            self.upd_lbl.config(text="Checking…")
+
+    def _update_checked(self, info, silent):
+        if Updater.is_newer(info):
+            self.update_info = info
+            self.upd_lbl.config(text=f"Version {info['version']} is available.")
+            self.upd_btn.config(state="normal")
+            self.log(f"Update available: v{info['version']} (you have v{__version__})")
+            if messagebox.askyesno("Update available",
+                                   f"{APP_NAME} {info['version']} is available "
+                                   f"(you have {__version__}).\n\n"
+                                   f"{info.get('notes') or ''}\n\nInstall it now? "
+                                   "The program restarts."):
+                self._install_update()
+        else:
+            when = time.strftime("%H:%M")
+            self.upd_lbl.config(text=f"You have the newest version (checked {when}).")
+            if not silent:
+                self.log("No update – you have the newest version.")
+
+    def _install_update(self):
+        if not self.update_info:
+            return
+        if self._job_running() or self._busy():
+            messagebox.showwarning("Busy", "Wait until the machine is finished.")
+            return
+        self.upd_lbl.config(text="Downloading…")
+        info = self.update_info
+
+        def job():
+            try:
+                Updater(log=self.log).install(info)
+            except Exception as e:
+                msg = f"Update failed: {e}"
+                file_log(traceback.format_exc())
+                self.call(lambda: (self.upd_lbl.config(text=msg), self.log(msg)))
+                return
+            self.log(f"Installed v{info['version']} – restarting…")
+            self.call(self._restart_quit)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _restart_quit(self):
+        self._save_config()
+        if self.ctrl:
+            try:
+                self.ctrl.close()
+            except Exception:
+                pass
+        self.destroy()
+        os._exit(0)
+
+    # ------------------------------------------------------------ run tab
+    def _run_set_program(self, text, name):
+        self.run_text = text
+        self.run_name = name
+        self.run_segs = parse_toolpath(text)
+        n = len(sendable_lines(text))
+        pierces = len(re.findall(r"^\s*M0*[34](?!\d)", text, re.M | re.I))
+        self.run_file_lbl.config(text=f"{name}\n{n} lines, {pierces} pierces")
+        self.run_stats.config(text=f"Ready: {name}")
+        self.run_prog["value"] = 0
+        self._draw_run()
+
+    def _run_load(self):
+        p = filedialog.askopenfilename(filetypes=[("G-code", "*.nc *.gcode *.ngc *.tap *.txt *.cnc"),
+                                                  ("All", "*.*")])
+        if p:
+            with open(p, errors="ignore") as f:
+                self._run_set_program(f.read(), os.path.basename(p))
+
+    def _run_use_processed(self):
+        txt = getattr(self, "processed_text", None)
+        if not txt:
+            messagebox.showinfo("Nothing processed", "Process a file on the G-code tab first.")
+            return
+        self._run_set_program(txt, getattr(self, "processed_name", "processed.nc"))
+
+    def _run_start(self):
+        if not self.run_text:
+            messagebox.showinfo("No program", "Load a G-code file first.")
+            return
+        if not self.ctrl:
+            messagebox.showwarning("Not connected", "Connect first (left panel).")
+            return
+        if self._busy() or self._job_running():
+            return
+        hub = getattr(self.ctrl, "hub", None)
+        if hub and hub.client_busy():
+            messagebox.showwarning("Machine in use", "The other program is sending commands.")
+            return
+        if hub and hub.state.startswith("Alarm"):
+            messagebox.showwarning("Alarm", "The machine is in ALARM. Home it or press Unlock ($X).")
+            return
+        dry = self.dry_var.get()
+        if not self._is_sim() and not messagebox.askokcancel(
+                "Start job", f"Run {self.run_name}{' (DRY RUN – torch off)' if dry else ''}?\n\n"
+                "• X0 Y0 set at the sheet corner\n• Torch height / IHS checked\n"
+                "• Eye/ear protection on, fire safety ready\n• Hand near the STOP button (Esc)"):
+            return
+        lines = sendable_lines(self.run_text, dry_run=dry)
+        self.sender = Sender(self.ctrl, lines, self.log,
+                             on_progress=lambda s: None,
+                             on_done=lambda s: self.call(lambda: self._run_done(s)))
+        self.sender.start()
+        self.pause_btn.config(text="❚❚  Pause")
+        self.log(f"Job started: {self.run_name} ({len(lines)} lines){' – DRY RUN' if dry else ''}")
+        self.nb.select(self.tab_run)
+
+    def _run_pause(self):
+        s = self.sender
+        if not s or s.acked >= len(s.lines):
+            return
+        if s.paused:
+            s.resume()
+            self.pause_btn.config(text="❚❚  Pause")
+            self.log("Resumed")
+        else:
+            s.pause()
+            self.pause_btn.config(text="▶  Resume")
+            self.log("Paused (feed hold)")
+
+    def _run_stop(self):
+        if self.sender:
+            self.sender.stop()
+            self.log("Job stopped. Torch off (soft reset). Unlock ($X) or home before moving.")
+
+    def _run_done(self, s):
+        dt = time.time() - (s.t0 or time.time())
+        if s.error:
+            self.log(f"Job ended: {s.error}")
+            self.run_stats.config(text=f"Ended: {s.error}")
+        else:
+            self.log(f"Job finished in {dt / 60:.1f} min")
+            self.run_stats.config(text=f"Finished {self.run_name} in {dt / 60:.1f} min")
+        self.pause_btn.config(text="❚❚  Pause")
+        self._draw_run()
+
+    def _update_run_stats(self):
+        s = self.sender
+        if not s or not s.lines:
+            return
+        frac = s.acked / len(s.lines)
+        self.run_prog["value"] = frac * 1000
+        if self._job_running():
+            dt = time.time() - s.t0
+            eta = dt / frac - dt if frac > 0.01 else 0
+            self.run_stats.config(text=(
+                f"{'PAUSED  ' if s.paused else 'Running '}{self.run_name}   "
+                f"line {s.acked}/{len(s.lines)}  ({frac * 100:.1f}%)\n"
+                f"Elapsed {dt / 60:5.1f} min   Remaining ~{eta / 60:5.1f} min"))
+        st = getattr(getattr(self.ctrl, "hub", None), "status", "")
+        m = re.search(r"Ov:(\d+),(\d+),(\d+)", st or "")
+        if m:
+            self.ov_lbl.config(text=f"Feed {m.group(1)}%   Rapid {m.group(2)}%")
+
+    def _draw_run(self):
+        cv = self.run_canvas
+        cv.delete("all")
+        W, H = cv.winfo_width(), cv.winfo_height()
+        if W < 20 or not self.run_segs:
+            if W > 20:
+                cv.create_text(W / 2, H / 2, text="No program loaded", fill="#666")
+            return
+        xs = [v for s in self.run_segs for v in (s[0], s[2])]
+        ys = [v for s in self.run_segs for v in (s[1], s[3])]
+        x0, x1, y0, y1 = min(xs + [0]), max(xs), min(ys + [0]), max(ys)
+        pad = 25
+        sc = min((W - 2 * pad) / max(x1 - x0, 1), (H - 2 * pad) / max(y1 - y0, 1))
+        P = lambda x, y: (pad + (x - x0) * sc, H - pad - (y - y0) * sc)
+        done = self.sender.acked if self.sender else 0
+        step = max(1, len(self.run_segs) // 40000)
+        for s in self.run_segs[::step]:
+            a, b, c, d, kind, li = s
+            if kind == "rapid":
+                cv.create_line(*P(a, b), *P(c, d), fill="#444", dash=(2, 3))
+            else:
+                col = ("#555" if li < done else "#ff9800") if kind == "cut" else "#3c6"
+                if kind == "cut" and li >= done:
+                    col = "#ff9800"
+                cv.create_line(*P(a, b), *P(c, d), fill=col, width=2 if kind == "cut" else 1)
+        ox, oy = P(0, 0)
+        cv.create_line(ox, oy, ox + 30, oy, fill="#f44", width=2, arrow="last")
+        cv.create_line(ox, oy, ox, oy - 30, fill="#4f4", width=2, arrow="last")
+        if self.ctrl:
+            try:
+                x, y, _ = self.ctrl.last_position()
+                px, py = P(x, y)
+                cv.create_oval(px - 6, py - 6, px + 6, py + 6, outline="#f0f", width=2)
+            except Exception:
+                pass
+        cv.create_text(W - 8, 8, anchor="ne", fill="#888",
+                       text=f"{x1 - x0:.0f} x {y1 - y0:.0f} mm   orange = to cut, grey = done, "
+                            "dashed = rapid")
 
     def _finder(self):
         return SheetFinder(self.ctrl, self.probe, log=self.log,
@@ -1172,9 +2598,11 @@ class App(tk.Tk):
 
     def _stop(self):
         self.stop_event.set()
-        if self.ctrl and not self.sim_var.get():
+        if self.sender and self._job_running():
+            self.sender.stop()
+        if self.ctrl and not self._is_sim():
             self.ctrl.emergency_stop()
-            self.log("Feed hold + soft reset sent. Re-home / unlock ($X) if needed.")
+            self.log("STOP: feed hold + soft reset sent (torch off). Unlock ($X) or home before moving.")
 
     def _set_zero(self):
         if not (self.ctrl and self.result):
@@ -1491,6 +2919,8 @@ class App(tk.Tk):
             return
         with open(p, "w") as f:
             f.write(text)
+        self.processed_text = text
+        self.processed_name = os.path.basename(p)
         self.gc_stats.config(text=(
             f"Pierces: {st['pierces']}   Cut length: {st['cut_mm'] / 1000:.2f} m   "
             f"Rapids: {st['rapid_mm'] / 1000:.2f} m\n"
@@ -1514,16 +2944,38 @@ class App(tk.Tk):
                 redraw = True
             elif kind == "call":
                 data()
-        self.find_btn.state(["disabled"] if self._busy() else ["!disabled"])
-        if self.ctrl and (not self._busy() or isinstance(self.ctrl, SimController)):
+        busy = self._busy() or self._job_running()
+        self.find_btn.state(["disabled"] if busy else ["!disabled"])
+        self.run_btn.state(["disabled"] if busy else ["!disabled"])
+        if self.ctrl:
             try:
-                x, y, z = self.ctrl.position()
+                hub = getattr(self.ctrl, "hub", None)
+                if hub:
+                    if hub.alive:
+                        hub.realtime(b"?")     # answer is read by the hub thread
+                    state = hub.state
+                else:
+                    state = "Idle (sim)"
+                x, y, z = self.ctrl.last_position()
                 self.pos_lbl.config(text=f"X {x:9.2f}\nY {y:9.2f}\nZ {z:9.2f}")
+                extra = ""
+                if hub and getattr(self.ctrl, "share", None):
+                    n = sum(1 for o in hub.owners if o.startswith("tcp:"))
+                    extra = f"\nShared: {n} program(s)"
+                self.state_lbl.config(text=f"State: {state}{extra}",
+                                      foreground="#c62828" if "Alarm" in state else "")
             except Exception:
                 pass
+            self._poll_n = getattr(self, "_poll_n", 0) + 1
+            if self.sender:
+                self._update_run_stats()
+                if self._job_running() and self._poll_n % 4 == 0:
+                    self._draw_run()
+            if self._poll_n % 3 == 0 and not redraw:
+                self._draw()
         if redraw:
             self._draw()
-        self.after(150, self._poll)
+        self.after(250, self._poll)
 
     def _draw(self):
         cv = self.canvas
@@ -1572,7 +3024,7 @@ class App(tk.Tk):
 
         if self.ctrl:
             try:
-                x, y, _ = self.ctrl.position()
+                x, y, _ = self.ctrl.last_position()
                 px, py = P(x, y)
                 cv.create_line(px - 8, py, px + 8, py, fill="#f0f", width=2)
                 cv.create_line(px, py - 8, px, py + 8, fill="#f0f", width=2)
@@ -1582,5 +3034,23 @@ class App(tk.Tk):
                        text="blue = sheet   orange = slat   red = nothing   pink + = torch")
 
 
-if __name__ == "__main__":
+def main():
+    hide_console()
+
+    def excepthook(exc, val, tb):
+        msg = "".join(traceback.format_exception(exc, val, tb))
+        file_log(msg)
+        try:
+            messagebox.showerror(APP_NAME, f"{val}\n\nDetails are in:\n{LOG_PATH}")
+        except Exception:
+            pass
+    sys.excepthook = excepthook
+    threading.excepthook = lambda a: file_log(
+        "".join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
+    file_log(f"--- start v{__version__} {'exe' if FROZEN else sys.executable}")
     App().mainloop()
+
+
+if __name__ == "__main__":
+    main()
+
