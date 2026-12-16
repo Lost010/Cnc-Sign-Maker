@@ -1285,38 +1285,85 @@ def menu():
 # with no internet. It is written to a temp folder that is deleted on close.
 def _free_server(data):
     """A localhost HTTP server that serves the page straight from memory (no file on disk).
-    Threaded, bound to 127.0.0.1 (never reachable from the network) on a free port."""
-    import http.server, socketserver, threading
+
+    Locked down so nothing but this program's own window can reach it:
+      * bound to 127.0.0.1 only (never reachable from the network);
+      * every request must come from a loopback client, or it is refused;
+      * the page lives at a secret random path, so another local program or a
+        web page in your browser cannot guess the URL;
+      * the Host header must be localhost/127.0.0.1 (stops DNS-rebinding tricks);
+      * only GET/HEAD are allowed; a strict set of security headers is sent and
+        the page may only talk to the font CDNs it needs.
+    Returns (httpd, port, token)."""
+    import http.server, socketserver, threading, secrets
     body = data.encode("utf-8") if isinstance(data, str) else data
+    token = secrets.token_urlsafe(24)
+    page_path = "/" + token
+    CSP = ("default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline' "
+           "https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com "
+           "https://cdn.jsdelivr.net; script-src 'self' 'unsafe-inline'; "
+           "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com "
+           "https://cdn.jsdelivr.net; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        server_version = "SignMaker"      # don't leak the Python version
+        sys_version = ""
+
+        def _loopback_ok(self):
+            # 1) client must be loopback  2) Host header must be local  3) path length sane
+            if self.client_address[0] not in ("127.0.0.1", "::1"):
+                return False
+            host = (self.headers.get("Host") or "").split(":")[0].strip("[]")
+            if host not in ("127.0.0.1", "localhost", "::1", ""):
+                return False
+            if len(self.path) > 300:
+                return False
+            return True
+
+        def _secure_headers(self):
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", CSP)
+
         def do_GET(self):
+            if self.command not in ("GET", "HEAD"):
+                self.send_error(405)
+                return
+            if not self._loopback_ok():
+                self.send_error(403)
+                return
             p = self.path.split("?")[0]
-            if p in ("/", "/index.html", "/Sign Designer.html"):
+            if p == page_path or p == page_path + "/":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
+                self._secure_headers()
                 self.end_headers()
                 if self.command != "HEAD":
                     try:
                         self.wfile.write(body)
                     except (BrokenPipeError, ConnectionResetError):
-                        pass                      # browser closed the tab mid-load; harmless
+                        pass                      # window closed the tab mid-load; harmless
             elif p == "/favicon.ico":
-                self.send_response(204)           # no icon, but don't log a 404 for it
+                self.send_response(204)
                 self.end_headers()
             else:
                 self.send_error(404)
 
         do_HEAD = do_GET
 
+        def do_POST(self):      # no endpoints accept data
+            self.send_error(405)
+        do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_POST
+
         def log_message(self, *a):
             pass                                  # keep the console quiet
 
     class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
         daemon_threads = True                     # requests never block shutdown
-        allow_reuse_address = True
+        allow_reuse_address = False               # don't share the port with anyone
 
     last = None
     for _ in range(20):                           # port 0 picks a free port; retry if one is snatched
@@ -1328,7 +1375,7 @@ def _free_server(data):
     else:
         raise last
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    return httpd, httpd.server_address[1]
+    return httpd, httpd.server_address[1], token
 
 
 def _old_ui_temp_sweep():
@@ -1370,8 +1417,8 @@ def run_gui():
     if HTML_TEMPLATE.startswith("__"):
         sys.exit("This copy has no designer page bundled. Rebuild with build.py.")
     _old_ui_temp_sweep()
-    httpd, port = _free_server(HTML_TEMPLATE)
-    url = f"http://127.0.0.1:{port}/"
+    httpd, port, token = _free_server(HTML_TEMPLATE)
+    url = f"http://127.0.0.1:{port}/{token}"
     browser = _app_browser()
     profile = Path(tempfile.mkdtemp(prefix="sign_maker_ui_"))   # browser's own cache, not the page
     try:

@@ -40,7 +40,7 @@ time if missing. Start it with "Plasma Sheet Finder.pyw" or
 Add --console to see the console for debugging.
 """
 
-__version__ = "3.0.1"
+__version__ = "3.1.0"
 
 import json
 import math
@@ -276,6 +276,37 @@ class StopRequested(Exception):
 # ==========================================================================
 # Connection layer: transports -> Hub -> (this program, sender, TCP clients)
 # ==========================================================================
+# --------------------------------------------------------------------------
+# Controller profiles (driver components)
+# --------------------------------------------------------------------------
+# A profile describes how to talk to one family of controller. GRBL, grblHAL
+# and FluidNC all speak the same text dialect, so they share one driver and
+# differ only in defaults. "Custom" is fully editable on the Connection tab,
+# so a controller that speaks a GRBL-like text protocol with different tokens
+# or baud can be added without touching the code.
+DEFAULT_CUSTOM_PROFILE = {
+    "name": "Custom", "baud": 115200, "status_char": "?", "reset_byte": 24,
+    "ok_token": "ok", "error_prefix": "error", "line_end": "\n",
+    "init_lines": ["$X"], "supports_probe": True, "welcome_contains": "for help]",
+}
+PROFILES = {
+    "grbl":    {**DEFAULT_CUSTOM_PROFILE, "name": "GRBL (Arduino / Uno / Nano)"},
+    "grblhal": {**DEFAULT_CUSTOM_PROFILE, "name": "grblHAL", "baud": 115200},
+    "fluidnc": {**DEFAULT_CUSTOM_PROFILE, "name": "FluidNC (ESP32)", "baud": 115200},
+    "custom":  dict(DEFAULT_CUSTOM_PROFILE),
+}
+PROFILE_LABELS = [("grbl", "GRBL (Arduino)"), ("grblhal", "grblHAL"),
+                  ("fluidnc", "FluidNC"), ("custom", "Custom / other…")]
+
+
+def get_profile(key, custom=None):
+    if key == "custom" and custom:
+        p = dict(DEFAULT_CUSTOM_PROFILE)
+        p.update(custom)
+        return p
+    return dict(PROFILES.get(key, PROFILES["grbl"]))
+
+
 class PortBusyError(Exception):
     def __init__(self, port):
         super().__init__(
@@ -367,15 +398,20 @@ class Hub:
     sender, TCP clients) can send lines; every ok/error is routed back to the
     owner of the line it answers (GRBL answers in order)."""
 
-    def __init__(self, transport, log=print):
+    def __init__(self, transport, log=print, profile=None):
         self.t = transport
         self.log = log
+        self.profile = profile or dict(DEFAULT_CUSTOM_PROFILE)
+        self.ok_token = self.profile.get("ok_token", "ok")
+        self.error_prefix = self.profile.get("error_prefix", "error")
+        self.status_char = (self.profile.get("status_char", "?") or "?").encode()
         self.pending = deque()
         self.plock = threading.Lock()
         self.wlock = threading.Lock()
         self.cmd_lock = threading.Lock()
         self.owners = {}                 # owner id -> callback(line)
         self.events = []                 # callbacks for ALARM / RESET / LOST
+        self.taps = []                   # callbacks for EVERY line (raw terminal)
         self.internal_q = queue.Queue()
         self.status = ""
         self.state = "Unknown"
@@ -385,8 +421,11 @@ class Hub:
         self.held = []
         self.last_client_line = 0.0
         self.alive = True
+        self.seen_welcome = False        # a controller banner has been received
+        self.last_banner = ""
         self.client_bufs = {}
         self.owners["internal"] = self.internal_q.put
+        self.owners["terminal"] = lambda line: None   # shown via taps instead
         threading.Thread(target=self._reader, daemon=True).start()
 
     # ---- low level
@@ -441,7 +480,12 @@ class Hub:
                 pass
 
     def _route(self, line):
-        if line == "ok" or line.startswith("error"):
+        for tap in list(self.taps):
+            try:
+                tap(line)
+            except Exception:
+                pass
+        if line == self.ok_token or line.startswith(self.error_prefix):
             with self.plock:
                 owner = self.pending.popleft() if self.pending else None
             self._deliver(owner, line)
@@ -452,9 +496,11 @@ class Hub:
                 self.status_n += 1
                 self.status_cv.notify_all()
             self._broadcast_clients(line)
-        elif line.startswith("Grbl ") or line.startswith("GrblHAL"):
+        elif line.startswith("Grbl ") or line.startswith("GrblHAL") or "for help]" in line:
             with self.plock:
                 self.pending.clear()
+            self.seen_welcome = True
+            self.last_banner = line
             self.log(f"Controller: {line}")
             self._broadcast_clients(line)
             self._event("RESET")
@@ -501,9 +547,9 @@ class Hub:
                     if not self.alive:
                         raise RuntimeError("Connection lost")
                     continue
-                if r == "ok":
+                if r == self.ok_token:
                     return lines
-                if r.startswith("error"):
+                if r.startswith(self.error_prefix):
                     raise RuntimeError(f"Controller: '{line}' -> {r}{grbl_error_text(r)}")
                 if r.startswith("ALARM"):
                     raise RuntimeError(f"Controller alarm during '{line}': {r}")
@@ -515,7 +561,7 @@ class Hub:
     def request_status(self, timeout=1.0):
         with self.status_cv:
             n = self.status_n
-        self.realtime(b"?")
+        self.realtime(self.status_char)
         with self.status_cv:
             self.status_cv.wait_for(lambda: self.status_n > n, timeout)
             return self.status
@@ -646,23 +692,54 @@ class GrblController:
     WCO_RE = re.compile(r"WCO:([-\d.]+),([-\d.]+),([-\d.]+)")
     PRB_RE = re.compile(r"\[PRB:([-\d.]+),([-\d.]+),([-\d.]+)(?:,[-\d.]+)*:(\d)\]")
 
-    def __init__(self, transport, log=print):
+    def __init__(self, transport, log=print, profile=None):
         self.log = log
-        self.hub = Hub(transport, log)
+        self.profile = profile or dict(DEFAULT_CUSTOM_PROFILE)
+        self.hub = Hub(transport, log, self.profile)
         self.wco = (0.0, 0.0, 0.0)
         self.name = transport.name
         self.share = None
-        time.sleep(0.3)
-        try:
-            self.send("", timeout=4)          # GRBL answers ok to an empty line
-        except Exception:
+        # Robust handshake: many boards reset and print a banner the instant the
+        # port opens, which would eat an empty-line "ok". So we poll for a status
+        # report (works even in Alarm) and also accept the power-on banner.
+        self.hub.realtime(b"\r\n")
+        deadline = time.time() + 6.0
+        ready = False
+        while time.time() < deadline:
+            if self.hub.seen_welcome:
+                ready = True
+                break
+            try:
+                if self.hub.request_status(0.6):
+                    ready = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.15)
+        if not ready:
             self.hub.close()
-            raise RuntimeError(f"No GRBL reply from {self.name}. Check the baud rate "
-                               "(115200 is usual) and that it is a GRBL/grblHAL/FluidNC board.")
+            raise RuntimeError(
+                f"{self.name} opened, but nothing answered like a GRBL controller.\n"
+                "• Check the baud rate (115200 is usual; some boards use 250000).\n"
+                "• Make sure it is a GRBL / grblHAL / FluidNC board – if it is a different\n"
+                "  controller, pick its type (or 'Custom') on the Connection tab.\n"
+                "• Try ticking 'Reset controller on connect'.")
+        for line in self.profile.get("init_lines", ["$X"]):
+            try:
+                self.send(line)      # e.g. $X clears a power-on alarm lock
+            except Exception:
+                pass
         try:
             self.position()
         except Exception:
             pass
+
+    def supports_probe(self):
+        return bool(self.profile.get("supports_probe", True))
+
+    def send_terminal(self, line):
+        """Send a raw line typed in the terminal (not tracked as a job line)."""
+        self.hub.send_line("terminal", line)
 
     @property
     def state(self):
@@ -791,6 +868,7 @@ class SimController:
         self.share = None
         self.name = "Simulator"
         self.state = "Idle"
+        self.profile = dict(DEFAULT_CUSTOM_PROFILE)
         self.w = random.choice([1220, 1500, 2440])
         self.h = random.choice([610, 1000, 1220])
         self.cx = self.w / 2 + random.uniform(60, 400)
@@ -847,6 +925,12 @@ class SimController:
 
     def last_position(self):
         return self.position()
+
+    def supports_probe(self):
+        return True
+
+    def send_terminal(self, line):
+        self.log(f"[SIM] >>> {line}")
 
     def move_xy(self, x, y, feed):
         if self.speed:
@@ -1558,7 +1642,8 @@ class App(tk.Tk):
         self.conn = {"mode": "sim", "port": "", "baud": "115200", "host": "192.168.0.1",
                      "tcp_port": "23", "reset": False, "keep_trying": True,
                      "share": False, "share_port": "2323", "share_lan": False,
-                     "auto_update": True, "auto_connect": False}
+                     "auto_update": True, "auto_connect": False,
+                     "profile": "grbl", "custom_profile": dict(DEFAULT_CUSTOM_PROFILE)}
         self.points = []
         self.result = None
         self.hmap = None
@@ -1967,13 +2052,24 @@ class App(tk.Tk):
                          ("sim", "Simulator (no machine)")]:
             ttk.Radiobutton(m, text=txt, value=val, variable=self.mode_var).pack(anchor="w")
 
+        ct = ttk.LabelFrame(col1, text="Controller type", padding=8)
+        ct.pack(fill="x", pady=(0, 6))
+        self.profile_var = tk.StringVar(
+            value=dict(PROFILE_LABELS).get(cfg.get("profile", "grbl")))
+        self._profile_key = {lbl: key for key, lbl in PROFILE_LABELS}
+        pcb = ttk.Combobox(ct, textvariable=self.profile_var, state="readonly",
+                           width=26, values=[lbl for _, lbl in PROFILE_LABELS])
+        pcb.pack(side="left")
+        pcb.bind("<<ComboboxSelected>>", lambda e: self._profile_changed())
+        ttk.Button(ct, text="Edit custom…", command=self._edit_custom_profile).pack(side="left", padx=6)
+
         s = ttk.LabelFrame(col1, text="COM port", padding=8)
         s.pack(fill="x", pady=6)
         self.port_var = tk.StringVar(value=cfg["port"])
         self.port_cb = ttk.Combobox(s, textvariable=self.port_var, width=34)
         self.port_cb.grid(row=0, column=0, columnspan=3, sticky="ew")
         ttk.Button(s, text="Refresh", command=self._refresh_ports).grid(row=1, column=0, sticky="ew", pady=2)
-        ttk.Button(s, text="Find GRBL", command=self._detect).grid(row=1, column=1, sticky="ew", pady=2)
+        ttk.Button(s, text="Find controller", command=self._detect).grid(row=1, column=1, sticky="ew", pady=2)
         ttk.Button(s, text="Release port", command=self._release).grid(row=1, column=2, sticky="ew", pady=2)
         ttk.Label(s, text="Baud").grid(row=2, column=0, sticky="w")
         self.baud_var = tk.StringVar(value=cfg["baud"])
@@ -2041,6 +2137,25 @@ class App(tk.Tk):
         ttk.Checkbutton(u, text="Check for updates when the program starts",
                         variable=self.autoupd_var).grid(row=3, column=0, columnspan=3, sticky="w")
 
+        term = ttk.LabelFrame(col2, text="Raw terminal (debug / identify an unknown controller)",
+                              padding=8)
+        term.pack(fill="both", expand=True, pady=6)
+        self.term_txt = tk.Text(term, height=8, bg="#0c0c0c", fg="#9fe39f",
+                                font=("Consolas", 9), wrap="word")
+        self.term_txt.pack(fill="both", expand=True)
+        trow = ttk.Frame(term)
+        trow.pack(fill="x", pady=(4, 0))
+        self.term_in = ttk.Entry(trow)
+        self.term_in.pack(side="left", fill="x", expand=True)
+        self.term_in.bind("<Return>", lambda e: self._term_send())
+        ttk.Button(trow, text="Send", command=self._term_send).pack(side="left", padx=4)
+        ttk.Button(trow, text="Identify", command=self._identify).pack(side="left")
+        ttk.Label(term, foreground="#888", justify="left",
+                  text="Type a line and press Send (e.g. ? for status, $$ for GRBL settings, "
+                       "$I for build info). 'Identify' asks the board what it is. Every byte "
+                       "the controller sends shows here — handy when a board will not connect.").pack(
+            anchor="w", pady=(4, 0))
+
         lg = ttk.LabelFrame(col2, text="Help", padding=8)
         lg.pack(fill="x")
         ttk.Button(lg, text="Open log / settings folder", command=self._open_app_dir).pack(anchor="w")
@@ -2066,7 +2181,108 @@ class App(tk.Tk):
             "tcp_port": self.tport_var.get().strip(), "reset": self.reset_var.get(),
             "keep_trying": self.keep_var.get(), "share": self.share_var.get(),
             "share_port": self.share_port_var.get().strip(), "share_lan": self.share_lan_var.get(),
-            "auto_update": self.autoupd_var.get(), "auto_connect": self.autocon_var.get()})
+            "auto_update": self.autoupd_var.get(), "auto_connect": self.autocon_var.get(),
+            "profile": self._profile_key.get(self.profile_var.get(), "grbl")})
+
+    def _current_profile(self):
+        return get_profile(self.conn.get("profile", "grbl"), self.conn.get("custom_profile"))
+
+    def _profile_changed(self):
+        key = self._profile_key.get(self.profile_var.get(), "grbl")
+        self.conn["profile"] = key
+        prof = self._current_profile()
+        self.baud_var.set(str(prof.get("baud", 115200)))
+        if key == "custom":
+            self._edit_custom_profile()
+        else:
+            self.log(f"Controller type: {prof['name']} (baud {prof['baud']})")
+
+    def _edit_custom_profile(self):
+        cp = dict(DEFAULT_CUSTOM_PROFILE)
+        cp.update(self.conn.get("custom_profile") or {})
+        win = tk.Toplevel(self)
+        win.title("Custom controller profile")
+        win.transient(self)
+        win.grab_set()
+        fields = [("name", "Name"), ("baud", "Baud rate"), ("status_char", "Status request char"),
+                  ("ok_token", "OK reply token"), ("error_prefix", "Error reply prefix"),
+                  ("welcome_contains", "Banner contains"), ("init_lines", "Init lines (comma sep)")]
+        vars_ = {}
+        for i, (k, lbl) in enumerate(fields):
+            ttk.Label(win, text=lbl).grid(row=i, column=0, sticky="w", padx=8, pady=3)
+            val = ",".join(cp["init_lines"]) if k == "init_lines" else cp[k]
+            v = tk.StringVar(value=str(val))
+            ttk.Entry(win, textvariable=v, width=30).grid(row=i, column=1, padx=8, pady=3)
+            vars_[k] = v
+        probe_v = tk.BooleanVar(value=cp.get("supports_probe", True))
+        ttk.Checkbutton(win, text="Controller supports G38 touch-probing",
+                        variable=probe_v).grid(row=len(fields), column=0, columnspan=2, sticky="w", padx=8)
+        ttk.Label(win, foreground="#888", wraplength=340, justify="left",
+                  text="For a controller that speaks a GRBL-like text protocol over serial. "
+                       "If it is a closed USB controller (MyPlasm, FlashCut, a USB-stick loader), "
+                       "this will not drive it — use the G-code tab to export files for its own "
+                       "software instead.").grid(row=len(fields) + 1, column=0, columnspan=2,
+                                                 padx=8, pady=6)
+
+        def save():
+            try:
+                cp2 = dict(DEFAULT_CUSTOM_PROFILE)
+                cp2.update({
+                    "name": vars_["name"].get().strip() or "Custom",
+                    "baud": int(float(vars_["baud"].get())),
+                    "status_char": (vars_["status_char"].get() or "?")[:1],
+                    "ok_token": vars_["ok_token"].get().strip() or "ok",
+                    "error_prefix": vars_["error_prefix"].get().strip() or "error",
+                    "welcome_contains": vars_["welcome_contains"].get().strip(),
+                    "init_lines": [s.strip() for s in vars_["init_lines"].get().split(",") if s.strip()],
+                    "supports_probe": probe_v.get()})
+            except ValueError:
+                messagebox.showerror("Profile", "Baud must be a number.")
+                return
+            self.conn["custom_profile"] = cp2
+            self.conn["profile"] = "custom"
+            self.profile_var.set(dict(PROFILE_LABELS)["custom"])
+            self.baud_var.set(str(cp2["baud"]))
+            self.log(f"Saved custom controller profile '{cp2['name']}'.")
+            win.destroy()
+        ttk.Button(win, text="Save", command=save).grid(row=len(fields) + 2, column=0,
+                                                         columnspan=2, pady=8)
+
+    def _term_write(self, text, tag=None):
+        self.term_txt.insert("end", text + "\n")
+        self.term_txt.see("end")
+
+    def _term_send(self):
+        if not self.ctrl:
+            self._term_write("(not connected)")
+            return
+        line = self.term_in.get().strip()
+        if not line:
+            return
+        self.term_in.delete(0, "end")
+        self._term_write(">>> " + line)
+        try:
+            if len(line) == 1 and line in "?!~":
+                self.ctrl.hub.realtime(line.encode())
+            else:
+                self.ctrl.send_terminal(line)
+        except Exception as e:
+            self._term_write(f"(error: {e})")
+
+    def _identify(self):
+        if not self.ctrl:
+            self._term_write("(connect first)")
+            return
+        self._term_write(">>> identify: ? , $I , $$")
+        for cmd in ("?", "$I", "$$"):
+            try:
+                if cmd == "?":
+                    self.ctrl.hub.realtime(b"?")
+                else:
+                    self.ctrl.send_terminal(cmd)
+                time.sleep(0.2)
+            except Exception as e:
+                self._term_write(f"(error: {e})")
 
     def _refresh_ports(self):
         ports = list_serial_ports()
@@ -2093,7 +2309,7 @@ class App(tk.Tk):
         baud = self.baud_var.get()
 
         def job():
-            self.log("Looking for GRBL on every free COM port…")
+            self.log("Looking for a GRBL-type controller on every free COM port…")
             found = detect_grbl_ports(int(baud), self.log)
             if found:
                 dev, desc, st = found[0]
@@ -2123,18 +2339,21 @@ class App(tk.Tk):
         self.con_btn.config(text="Cancel")
         self._set_conn_label("Connecting…", "#b26a00")
 
+        prof = get_profile(cfg.get("profile", "grbl"), cfg.get("custom_profile"))
+
         def job():
             try:
                 if cfg["mode"] == "sim":
                     ctrl = SimController(log=self.log)
                     ctrl.speed = 0.01
                 elif cfg["mode"] == "network":
-                    ctrl = GrblController(TcpTransport(cfg["host"], cfg["tcp_port"]), log=self.log)
+                    ctrl = GrblController(TcpTransport(cfg["host"], cfg["tcp_port"]),
+                                          log=self.log, profile=prof)
                 else:
                     if not cfg["port"]:
                         raise RuntimeError("Pick a COM port on the Connection & updates tab.")
                     ctrl = GrblController(SerialTransport(cfg["port"], cfg["baud"], cfg["reset"]),
-                                          log=self.log)
+                                          log=self.log, profile=prof)
                 if cfg["share"] and ctrl.hub:
                     try:
                         ctrl.share = TcpShare(ctrl.hub, cfg["share_port"], cfg["share_lan"], self.log)
@@ -2142,6 +2361,7 @@ class App(tk.Tk):
                         self.log(f"Could not share on port {cfg['share_port']}: {e}")
                 if ctrl.hub:
                     ctrl.hub.events.append(lambda ev: ev == "LOST" and self.call(self._on_lost))
+                    ctrl.hub.taps.append(lambda ln: self.call(lambda: self._term_write(ln)))
                 self.call(lambda: self._connected(ctrl))
             except PortBusyError as e:
                 self.call(lambda: self._busy_port(str(e), cfg))
@@ -2309,7 +2529,19 @@ class App(tk.Tk):
         self.worker.start()
         return True
 
+    def _require_probe(self):
+        if self.ctrl and not self.ctrl.supports_probe():
+            messagebox.showwarning(
+                "Probing not available",
+                "The selected controller type is marked as not supporting G38 touch-probing, "
+                "so edge finding, Z touch-off and height mapping can't run. Use the G-code tab "
+                "to prepare cut files for this controller's own software instead.")
+            return False
+        return True
+
     def _confirm_real(self, what):
+        if not self._require_probe():
+            return False
         if self._is_sim():
             return True
         return messagebox.askokcancel(

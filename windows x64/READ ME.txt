@@ -16,8 +16,13 @@ HOW TO BUILD THE PROGRAM
 USING THE PROGRAM
   Double-click sign_maker.exe. The designer opens in its own window with a live
   preview. The program hosts the page on your own computer (127.0.0.1) on a free
-  port and serves it straight from memory: no page file is written to disk, and
-  nothing is loaded from the internet.
+  port and serves it straight from memory: no page file is written to disk.
+
+  The local page is locked down: it is bound to 127.0.0.1 only (never reachable
+  from the network), it lives at a secret random web address that changes every
+  run, it only answers requests from your own computer with a local Host header,
+  it accepts only GET requests, and it sends a strict Content-Security-Policy.
+  So no other program or web page on your computer can read or drive it.
 
   Finished files (DXF, SVG, PNG, settings) go into a 'signs' folder next to
   sign_maker.exe.

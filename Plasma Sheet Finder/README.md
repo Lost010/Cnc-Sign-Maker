@@ -37,7 +37,18 @@ Windows lets only **one** program open a COM port at a time. No extra drivers ar
 3. **Take turns** — *Release port*, use the other program, disconnect it there; with *Keep trying* this program reconnects by itself.
 4. **Network** — FluidNC / grblHAL boards with WiFi/Ethernet accept a network connection while USB is in use.
 
-If the COM port doesn't show: plug in the USB cable, press **Refresh** or **Find GRBL**, or type it (e.g. `COM7`). Device Manager → *Ports (COM & LPT)* shows the number.
+If the COM port doesn't show: plug in the USB cable, press **Refresh** or **Find controller**, or type it (e.g. `COM7`). Device Manager → *Ports (COM & LPT)* shows the number. If no COM port ever appears, your controller may not use one (many closed "Spark"/MyPlasm/FlashCut tables don't) — see *Controller type* below.
+
+## Controller type
+
+Pick the board on the **Connection & updates** tab:
+
+- **GRBL (Arduino)**, **grblHAL**, **FluidNC** — the supported boards.
+- **Custom / other…** — for any controller that speaks a GRBL-like text protocol over serial. **Edit custom…** lets you set the baud rate, the status-request character, the "ok"/error tokens, the start-up lines and whether it supports `G38` touch-probing.
+
+The **Raw terminal** (same tab) lets you type straight to the board and watch every byte it sends back — type `?` for status, `$$` / `$I` on GRBL, or press **Identify**. Use it to work out what an unknown board is and whether this program can drive it.
+
+If the table uses a **closed USB controller** (MyPlasm, FlashCut, a USB-stick loader, a proprietary dongle), this program can't move it directly. Use the **G-code** tab to add IHS, pierce/cut heights, warp and skew to your files and cut them from that controller's own software.
 
 ## Auto-update
 

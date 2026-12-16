@@ -17,4 +17,9 @@ USE
     ./sign_maker --help
     Files (DXF, SVG, PNG, settings) go into a 'signs' folder next to sign_maker.
 
+    The designer page is served only on 127.0.0.1 (never on the network), at a
+    secret random address that changes each run, only to local requests, GET
+    only, with a strict Content-Security-Policy - so nothing else on the machine
+    can read or drive it.
+
 NO BUILD:  ./run_without_building.sh   runs it directly with Python.
